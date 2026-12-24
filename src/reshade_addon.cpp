@@ -8,11 +8,13 @@
 
 #include <reshade.hpp>
 
+#include <cstdio>
 #include <cwctype>
 #include <cstring>
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "config.hpp"
@@ -62,9 +64,13 @@ namespace
 
         uint64_t frameCounter = 0;
         uint64_t upgradedCount = 0;
+        uint64_t patchedEmissiveCount = 0;
 
         uint64_t currentPipeline = 0;
+        bool emissiveBoostEnabled = false;
         std::unordered_set<uint64_t> trueHdrPipelines;
+        std::unordered_map<uint64_t, GLint> trueHdrEmissiveToggleLoc;
+        std::unordered_map<uint64_t, GLint> emissiveBoostUniformLoc;
 
         GLuint hdrSceneFbo = 0;
         GLuint hdrSceneTex = 0;
@@ -175,6 +181,9 @@ namespace
         loadExt(g.glBindRenderbuffer, "glBindRenderbuffer", "glBindRenderbufferEXT");
         loadExt(g.glRenderbufferStorage, "glRenderbufferStorage", "glRenderbufferStorageEXT");
         loadExt(g.glBlendFuncSeparate, "glBlendFuncSeparate", "glBlendFuncSeparateEXT");
+        loadExt(g.glGetUniformLocation, "glGetUniformLocation", "glGetUniformLocationARB");
+        loadExt(g.glGetUniformiv, "glGetUniformiv", "glGetUniformivARB");
+        loadExt(g.glUniform1f, "glUniform1f", "glUniform1fARB");
 
         loadExt(g.glGenBuffers, "glGenBuffers", "glGenBuffersARB");
         loadExt(g.glDeleteBuffers, "glDeleteBuffers", "glDeleteBuffersARB");
@@ -519,6 +528,64 @@ namespace
         return true;
     }
 
+    bool OnCreatePipeline(
+        reshade::api::device* device,
+        reshade::api::pipeline_layout /*layout*/,
+        uint32_t subobject_count,
+        const reshade::api::pipeline_subobject* subobjects)
+    {
+        if (device->get_api() != reshade::api::device_api::opengl)
+            return false;
+        const float boost = omwhdr::GetConfig().emissiveHdrBoost;
+        if (boost <= 1.001f)
+            return false;
+
+        constexpr std::string_view kDecl = "uniform float emissiveMult;";
+        constexpr std::string_view kTarget = "getEmissionColor().xyz * emissiveMult";
+        thread_local std::string patchedSrc;
+
+        for (uint32_t i = 0; i < subobject_count; ++i)
+        {
+            if (subobjects[i].type != reshade::api::pipeline_subobject_type::vertex_shader &&
+                subobjects[i].type != reshade::api::pipeline_subobject_type::pixel_shader)
+                continue;
+            auto* sh = static_cast<reshade::api::shader_desc*>(subobjects[i].data);
+            if (!sh || !sh->code || sh->code_size == 0)
+                continue;
+
+            std::string_view src(static_cast<const char*>(sh->code), sh->code_size);
+            const size_t declPos = src.find(kDecl);
+            const size_t targetPos = src.find(kTarget);
+            if (declPos == std::string_view::npos || targetPos == std::string_view::npos || declPos > targetPos)
+                continue;
+
+            constexpr std::string_view kDeclRepl =
+                "uniform float emissiveMult;\nuniform float omwHdrEmissiveBoost;";
+            constexpr std::string_view kTargetRepl =
+                "(getEmissionColor().xyz * emissiveMult * mix(1.0, max(omwHdrEmissiveBoost, 1.0), step(0.85, max(getEmissionColor().r, max(getEmissionColor().g, getEmissionColor().b)))))";
+
+            patchedSrc.clear();
+            patchedSrc.reserve(src.size() + 200);
+            patchedSrc.append(src.substr(0, declPos));
+            patchedSrc.append(kDeclRepl);
+            patchedSrc.append(src.substr(declPos + kDecl.size(), targetPos - (declPos + kDecl.size())));
+            patchedSrc.append(kTargetRepl);
+            patchedSrc.append(src.substr(targetPos + kTarget.size()));
+
+            sh->code = patchedSrc.data();
+            sh->code_size = patchedSrc.size();
+
+            if (++g_state.patchedEmissiveCount <= 4)
+            {
+                omwhdr::LogInfo("[ReShade] Patched OpenMW %s emissive shader (live F2 toggle, boost=%.2fx)",
+                    subobjects[i].type == reshade::api::pipeline_subobject_type::vertex_shader ? "vertex" : "fragment",
+                    boost);
+            }
+            return true;
+        }
+        return false;
+    }
+
     void OnInitPipeline(
         reshade::api::device* device,
         reshade::api::pipeline_layout /*layout*/,
@@ -528,6 +595,15 @@ namespace
     {
         if (device->get_api() != reshade::api::device_api::opengl)
             return;
+
+        EnsureGlProcsLoaded();
+        const GLuint glProg = static_cast<GLuint>(pipeline.handle & 0xFFFFFFFFu);
+        if (g_state.glLoaded && g_state.gl.glGetUniformLocation && glProg != 0)
+        {
+            const GLint eLoc = g_state.gl.glGetUniformLocation(glProg, "omwHdrEmissiveBoost");
+            if (eLoc >= 0)
+                g_state.emissiveBoostUniformLoc[pipeline.handle] = eLoc;
+        }
 
         for (uint32_t i = 0; i < subobject_count; ++i)
         {
@@ -540,6 +616,12 @@ namespace
             if (src.find(kTrueHdrMarker) != std::string_view::npos)
             {
                 g_state.trueHdrPipelines.insert(pipeline.handle);
+                if (g_state.glLoaded && g_state.gl.glGetUniformLocation && glProg != 0)
+                {
+                    const GLint tLoc = g_state.gl.glGetUniformLocation(glProg, "uHdrEmissiveBoost");
+                    if (tLoc >= 0)
+                        g_state.trueHdrEmissiveToggleLoc[pipeline.handle] = tLoc;
+                }
                 omwhdr::LogInfo("[ReShade] Identified true_hdr.omwfx pipeline (0x%llX).",
                     static_cast<unsigned long long>(pipeline.handle));
                 break;
@@ -550,6 +632,8 @@ namespace
     void OnDestroyPipeline(reshade::api::device* /*device*/, reshade::api::pipeline pipeline)
     {
         g_state.trueHdrPipelines.erase(pipeline.handle);
+        g_state.trueHdrEmissiveToggleLoc.erase(pipeline.handle);
+        g_state.emissiveBoostUniformLoc.erase(pipeline.handle);
         if (g_state.currentPipeline == pipeline.handle)
             g_state.currentPipeline = 0;
     }
@@ -558,6 +642,16 @@ namespace
     {
         if ((stages & reshade::api::pipeline_stage::pixel_shader) != static_cast<reshade::api::pipeline_stage>(0))
             g_state.currentPipeline = pipeline.handle;
+
+        if (!g_state.inInternalCall && g_state.glLoaded && g_state.gl.glUniform1f && pipeline.handle != 0)
+        {
+            auto it = g_state.emissiveBoostUniformLoc.find(pipeline.handle);
+            if (it != g_state.emissiveBoostUniformLoc.end())
+            {
+                const float val = g_state.emissiveBoostEnabled ? omwhdr::GetConfig().emissiveHdrBoost : 1.0f;
+                g_state.gl.glUniform1f(it->second, val);
+            }
+        }
     }
 
     void OnBindRenderTargets(
@@ -596,6 +690,17 @@ namespace
         if (!g_state.uiOverlayActive && g_state.currentPipeline != 0 &&
             g_state.trueHdrPipelines.count(g_state.currentPipeline) > 0)
         {
+            if (g_state.gl.glGetUniformiv)
+            {
+                auto it = g_state.trueHdrEmissiveToggleLoc.find(g_state.currentPipeline);
+                if (it != g_state.trueHdrEmissiveToggleLoc.end())
+                {
+                    GLint toggleVal = 0;
+                    const GLuint glProg = static_cast<GLuint>(g_state.currentPipeline & 0xFFFFFFFFu);
+                    g_state.gl.glGetUniformiv(glProg, it->second, &toggleVal);
+                    g_state.emissiveBoostEnabled = (toggleVal != 0);
+                }
+            }
             g_state.sawTrueHdrThisFrame = true;
             if (g_state.logicalBackbufferBound && instance_count <= 1)
             {
@@ -861,13 +966,14 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID /*lpvReserved*/)
 
         auto cfg = omwhdr::LoadOrCreateConfig();
         g_state.userHdrEnabled = cfg.enabled;
-        omwhdr::LogInfo("OpenMW True HDR ReShade Add-on loaded (v1.3.0)");
+        omwhdr::LogInfo("OpenMW True HDR ReShade Add-on loaded (v1.4.0)");
 
         reshade::register_event<reshade::addon_event::init_effect_runtime>(OnInitEffectRuntime);
         reshade::register_event<reshade::addon_event::destroy_effect_runtime>(OnDestroyEffectRuntime);
         reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
         reshade::register_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
         reshade::register_event<reshade::addon_event::create_resource>(OnCreateResource);
+        reshade::register_event<reshade::addon_event::create_pipeline>(OnCreatePipeline);
         reshade::register_event<reshade::addon_event::init_pipeline>(OnInitPipeline);
         reshade::register_event<reshade::addon_event::destroy_pipeline>(OnDestroyPipeline);
         reshade::register_event<reshade::addon_event::bind_pipeline>(OnBindPipeline);

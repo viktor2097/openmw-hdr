@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstddef>
 
+using GLchar = char;
 using GLsizeiptr = std::ptrdiff_t;
 using GLuint64 = std::uint64_t;
 
@@ -92,6 +93,9 @@ using PFNGLBINDRENDERBUFFERPROC = void(APIENTRY*)(GLenum target, GLuint renderbu
 using PFNGLRENDERBUFFERSTORAGEPROC = void(APIENTRY*)(GLenum target, GLenum internalformat, GLsizei width, GLsizei height);
 
 using PFNGLBLENDFUNCSEPARATEPROC = void(APIENTRY*)(GLenum sfactorRGB, GLenum dfactorRGB, GLenum sfactorAlpha, GLenum dfactorAlpha);
+using PFNGLGETUNIFORMLOCATIONPROC = GLint(APIENTRY*)(GLuint program, const GLchar* name);
+using PFNGLGETUNIFORMIVPROC = void(APIENTRY*)(GLuint program, GLint location, GLint* params);
+using PFNGLUNIFORM1FPROC = void(APIENTRY*)(GLint location, GLfloat v0);
 
 // PBO
 using PFNGLGENBUFFERSPROC = void(APIENTRY*)(GLsizei n, GLuint* buffers);

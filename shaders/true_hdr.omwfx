@@ -100,8 +100,20 @@ uniform_float uGamutExpand {
     step = 0.02;
 }
 
+uniform_bool uHdrEmissiveBoost {
+    header = "HDR Glow & Sharpening";
+    display_name = "HDR Emissive Light Boost";
+    description = "Boosts full-emissive light fixtures (street lampposts, glowing windows) into proper HDR brightness instead of SDR paper white.";
+    default = false;
+}
+
+uniform_bool uHdrBloom {
+    display_name = "HDR Light Glow (Bloom)";
+    description = "Adds a subtle, shimmer-free linear-HDR glow around bright highlights (lampposts, torches, lava, spells).";
+    default = false;
+}
+
 uniform_float uSharpness {
-    header = "Sharpening (HDR RCAS)";
     display_name = "HDR Adaptive Sharpening (RCAS)";
     description = "PQ-space contrast-adaptive sharpening (0.0 = off, 1.0 = max). Preserves HDR highlights without clipping or negative ringing.";
     default = 0.0;
@@ -121,6 +133,78 @@ uniform_bool uHeatmap {
     display_name = "HDR MaxCLL Heatmap";
     description = "Grey <= paper white, cyan 200-400, green 400-700, yellow/red 700-peak, magenta >= peak.";
     default = false;
+}
+
+render_target RT_Bloom1 {
+    width_ratio = 0.5;
+    height_ratio = 0.5;
+    internal_format = rgb16f;
+    source_format = rgb;
+    source_type = half_float;
+    mag_filter = linear;
+    min_filter = linear;
+    wrap_s = clamp_to_edge;
+    wrap_t = clamp_to_edge;
+}
+
+render_target RT_Bloom2 {
+    width_ratio = 0.25;
+    height_ratio = 0.25;
+    internal_format = rgb16f;
+    source_format = rgb;
+    source_type = half_float;
+    mag_filter = linear;
+    min_filter = linear;
+    wrap_s = clamp_to_edge;
+    wrap_t = clamp_to_edge;
+}
+
+render_target RT_Bloom3 {
+    width_ratio = 0.125;
+    height_ratio = 0.125;
+    internal_format = rgb16f;
+    source_format = rgb;
+    source_type = half_float;
+    mag_filter = linear;
+    min_filter = linear;
+    wrap_s = clamp_to_edge;
+    wrap_t = clamp_to_edge;
+}
+
+render_target RT_Bloom4 {
+    width_ratio = 0.0625;
+    height_ratio = 0.0625;
+    internal_format = rgb16f;
+    source_format = rgb;
+    source_type = half_float;
+    mag_filter = linear;
+    min_filter = linear;
+    wrap_s = clamp_to_edge;
+    wrap_t = clamp_to_edge;
+}
+
+render_target RT_BloomUp3 {
+    width_ratio = 0.125;
+    height_ratio = 0.125;
+    internal_format = rgb16f;
+    source_format = rgb;
+    source_type = half_float;
+    mag_filter = linear;
+    min_filter = linear;
+    wrap_s = clamp_to_edge;
+    wrap_t = clamp_to_edge;
+}
+
+render_target RT_BloomUp2 {
+    width_ratio = 0.25;
+    height_ratio = 0.25;
+    internal_format = rgb16f;
+    source_format = rgb;
+    source_type = half_float;
+    mag_filter = linear;
+    min_filter = linear;
+    wrap_s = clamp_to_edge;
+    wrap_t = clamp_to_edge;
 }
 
 shared {
@@ -280,6 +364,49 @@ shared {
         return mix(vec3(y), c, t);
     }
 
+    vec3 bloom_prefilter(vec3 lin)
+    {
+        float y = hdr_luma(lin);
+        float thresh = 0.95;
+        float knee = 0.45;
+        float soft = clamp(y - thresh + knee, 0.0, 2.0 * knee);
+        soft = (soft * soft) / max(4.0 * knee, 1e-5);
+        float contrib = max(soft, y - thresh) / max(y, 1e-5);
+        vec3 b = lin * contrib;
+        float bLuma = hdr_luma(b);
+        if (bLuma > 10.0)
+            b *= 10.0 / bLuma;
+        return max(b, vec3(0.0));
+    }
+
+    float karis_weight(vec3 c)
+    {
+        return 1.0 / (1.0 + hdr_luma(c));
+    }
+
+    vec3 downsample_box4(sampler2D tex, vec2 uv, vec2 halfTexel)
+    {
+        vec3 a = omw_Texture2D(tex, uv + vec2(-halfTexel.x, -halfTexel.y)).rgb;
+        vec3 b = omw_Texture2D(tex, uv + vec2( halfTexel.x, -halfTexel.y)).rgb;
+        vec3 c = omw_Texture2D(tex, uv + vec2(-halfTexel.x,  halfTexel.y)).rgb;
+        vec3 d = omw_Texture2D(tex, uv + vec2( halfTexel.x,  halfTexel.y)).rgb;
+        return (a + b + c + d) * 0.25;
+    }
+
+    vec3 upsample_tent9(sampler2D tex, vec2 uv, vec2 texel)
+    {
+        vec3 c = omw_Texture2D(tex, uv).rgb * 4.0;
+        c += (omw_Texture2D(tex, uv + vec2(-texel.x,  0.0)).rgb +
+              omw_Texture2D(tex, uv + vec2( texel.x,  0.0)).rgb +
+              omw_Texture2D(tex, uv + vec2( 0.0, -texel.y)).rgb +
+              omw_Texture2D(tex, uv + vec2( 0.0,  texel.y)).rgb) * 2.0;
+        c += omw_Texture2D(tex, uv + vec2(-texel.x, -texel.y)).rgb +
+             omw_Texture2D(tex, uv + vec2( texel.x, -texel.y)).rgb +
+             omw_Texture2D(tex, uv + vec2(-texel.x,  texel.y)).rgb +
+             omw_Texture2D(tex, uv + vec2( texel.x,  texel.y)).rgb;
+        return c * 0.0625;
+    }
+
     vec3 nit_heatmap(float nits, float paperWhite, float peak)
     {
         if (nits <= paperWhite)
@@ -294,12 +421,96 @@ shared {
     }
 }
 
-fragment hdr_tonemap {
+fragment bloom_down1(target = RT_Bloom1) {
+    omw_In vec2 omw_TexCoord;
+
+    void main()
+    {
+        if (!uHdrBloom)
+        {
+            omw_FragColor = vec4(0.0);
+            return;
+        }
+        vec2 o = omw.rcpResolution * 0.5;
+        vec3 s0 = bloom_prefilter(srgb_to_linear_extended(omw_GetLastShader(omw_TexCoord + vec2(-o.x, -o.y)).rgb));
+        vec3 s1 = bloom_prefilter(srgb_to_linear_extended(omw_GetLastShader(omw_TexCoord + vec2( o.x, -o.y)).rgb));
+        vec3 s2 = bloom_prefilter(srgb_to_linear_extended(omw_GetLastShader(omw_TexCoord + vec2(-o.x,  o.y)).rgb));
+        vec3 s3 = bloom_prefilter(srgb_to_linear_extended(omw_GetLastShader(omw_TexCoord + vec2( o.x,  o.y)).rgb));
+        float w0 = karis_weight(s0);
+        float w1 = karis_weight(s1);
+        float w2 = karis_weight(s2);
+        float w3 = karis_weight(s3);
+        vec3 avg = (s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3) / max(w0 + w1 + w2 + w3, 1e-5);
+        omw_FragColor = vec4(avg, 1.0);
+    }
+}
+
+fragment bloom_down2(target = RT_Bloom2, rt1 = RT_Bloom1) {
+    omw_In vec2 omw_TexCoord;
+
+    void main()
+    {
+        if (!uHdrBloom) { omw_FragColor = vec4(0.0); return; }
+        omw_FragColor = vec4(downsample_box4(RT_Bloom1, omw_TexCoord, omw.rcpResolution * 1.0), 1.0);
+    }
+}
+
+fragment bloom_down3(target = RT_Bloom3, rt1 = RT_Bloom2) {
+    omw_In vec2 omw_TexCoord;
+
+    void main()
+    {
+        if (!uHdrBloom) { omw_FragColor = vec4(0.0); return; }
+        omw_FragColor = vec4(downsample_box4(RT_Bloom2, omw_TexCoord, omw.rcpResolution * 2.0), 1.0);
+    }
+}
+
+fragment bloom_down4(target = RT_Bloom4, rt1 = RT_Bloom3) {
+    omw_In vec2 omw_TexCoord;
+
+    void main()
+    {
+        if (!uHdrBloom) { omw_FragColor = vec4(0.0); return; }
+        omw_FragColor = vec4(downsample_box4(RT_Bloom3, omw_TexCoord, omw.rcpResolution * 4.0), 1.0);
+    }
+}
+
+fragment bloom_up3(target = RT_BloomUp3, rt1 = RT_Bloom3, rt2 = RT_Bloom4) {
+    omw_In vec2 omw_TexCoord;
+
+    void main()
+    {
+        if (!uHdrBloom) { omw_FragColor = vec4(0.0); return; }
+        vec3 cur = omw_Texture2D(RT_Bloom3, omw_TexCoord).rgb;
+        vec3 up = upsample_tent9(RT_Bloom4, omw_TexCoord, omw.rcpResolution * 16.0);
+        omw_FragColor = vec4(cur + up * 0.85, 1.0);
+    }
+}
+
+fragment bloom_up2(target = RT_BloomUp2, rt1 = RT_Bloom2, rt2 = RT_BloomUp3) {
+    omw_In vec2 omw_TexCoord;
+
+    void main()
+    {
+        if (!uHdrBloom) { omw_FragColor = vec4(0.0); return; }
+        vec3 cur = omw_Texture2D(RT_Bloom2, omw_TexCoord).rgb;
+        vec3 up = upsample_tent9(RT_BloomUp3, omw_TexCoord, omw.rcpResolution * 8.0);
+        omw_FragColor = vec4(cur + up * 0.75, 1.0);
+    }
+}
+
+fragment hdr_tonemap(rt1 = RT_Bloom1, rt2 = RT_BloomUp2) {
     omw_In vec2 omw_TexCoord;
 
     void main()
     {
         vec3 col = srgb_to_linear_extended(omw_GetLastShader(omw_TexCoord).rgb);
+        if (uHdrBloom)
+        {
+            vec3 tight = upsample_tent9(RT_Bloom1, omw_TexCoord, omw.rcpResolution * 2.0);
+            vec3 wide = upsample_tent9(RT_BloomUp2, omw_TexCoord, omw.rcpResolution * 4.0);
+            col += tight * 0.04 + wide * 0.05;
+        }
         col *= exp2(uExposure);
         col = max(col + vec3(uShadowToe), vec3(0.0));
         col = pow(max(col / 0.18, vec3(0.0)), vec3(uContrast)) * 0.18;
@@ -392,7 +603,8 @@ fragment hdr_rcas {
             scRgb = protect_peak_channels(scRgb, uPeakNits / 80.0);
         }
 
-        scRgb *= OPENMW_TRUE_HDR_OUTPUT_PASS;
+        // Keep uHdrEmissiveBoost active so openmw_true_hdr.addon64 can read the live F2 toggle.
+        scRgb *= OPENMW_TRUE_HDR_OUTPUT_PASS * mix(1.0, 1.000001, float(uHdrEmissiveBoost));
 
         if (uHeatmap)
         {
@@ -405,8 +617,8 @@ fragment hdr_rcas {
 }
 
 technique {
-    description = "Native HDR output + optional PQ-space HDR RCAS sharpening for OpenMW 0.51.0. Place last in the shader chain.";
-    version = "1.3";
+    description = "Native HDR output + optional HDR bloom and PQ-space HDR RCAS for OpenMW 0.49+. Place last in the shader chain.";
+    version = "1.4";
     author = "openmw-true-hdr";
-    passes = hdr_tonemap, hdr_rcas;
+    passes = bloom_down1, bloom_down2, bloom_down3, bloom_down4, bloom_up3, bloom_up2, hdr_tonemap, hdr_rcas;
 }

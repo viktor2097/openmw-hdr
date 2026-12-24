@@ -27,6 +27,7 @@ namespace omwhdr
         bool debugLog = false;
         float uiPaperWhiteNits = 200.0f;
         float fallbackSdrPaperWhiteNits = 200.0f;
+        float emissiveHdrBoost = 1.5f;
         OutputMode outputMode = OutputMode::ScRGB;
         TransferMode transferMode = TransferMode::Auto;
     };

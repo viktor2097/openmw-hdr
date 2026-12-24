@@ -54,6 +54,9 @@ namespace omwhdr
         PFNGLRENDERBUFFERSTORAGEPROC glRenderbufferStorage = nullptr;
 
         PFNGLBLENDFUNCSEPARATEPROC glBlendFuncSeparate = nullptr;
+        PFNGLGETUNIFORMLOCATIONPROC glGetUniformLocation = nullptr;
+        PFNGLGETUNIFORMIVPROC glGetUniformiv = nullptr;
+        PFNGLUNIFORM1FPROC glUniform1f = nullptr;
 
         PFNGLGENBUFFERSPROC glGenBuffers = nullptr;
         PFNGLDELETEBUFFERSPROC glDeleteBuffers = nullptr;

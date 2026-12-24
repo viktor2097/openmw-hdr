@@ -89,6 +89,8 @@ namespace omwhdr
                 << "TransferMode = auto\n"
                 << "UiPaperWhiteNits = 200.0\n"
                 << "FallbackSdrPaperWhiteNits = 200.0\n"
+                << "# 1.0 = vanilla emissive cap, 1.5-1.75 = HDR boost for full-emissive light panes (lampposts, windows)\n"
+                << "EmissiveHdrBoost = 1.5\n"
                 << "AllowTearing = true\n"
                 << "DebugLog = false\n";
         }
@@ -177,6 +179,10 @@ namespace omwhdr
             else if (key == "fallbacksdrpaperwhitenits")
             {
                 try { cfg.fallbackSdrPaperWhiteNits = std::clamp(std::stof(val), 40.0f, 1000.0f); } catch (...) {}
+            }
+            else if (key == "emissivehdrboost")
+            {
+                try { cfg.emissiveHdrBoost = std::clamp(std::stof(val), 1.0f, 3.0f); } catch (...) {}
             }
             else if (key == "outputmode")
             {

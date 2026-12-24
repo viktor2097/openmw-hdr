@@ -37,7 +37,7 @@ ReShade `.fx` shaders run directly on the 16-bit float scRGB HDR buffer, and Lil
   - **Display Calibration:** Peak Brightness (Nits), Scene Paper White, UI / HUD Brightness
   - **Tone Mapping:** `Roll-off`, `GT HDR`, `Reinhard`, `AgX`, `Raw`, Exposure, Roll-off Start, HDR Core Highlight Boost
   - **Color & Grading:** Contrast, Black Floor Offset, Saturation, Wide-Gamut Expansion
-  - **Sharpening (HDR RCAS):** Optional PQ-space contrast-adaptive sharpening + noise reduction
+  - **HDR Glow & Sharpening:** Optional **HDR Emissive Light Boost** (live 1.5x boost for full-emissive light fixtures like street lampposts), **HDR Light Glow (Bloom)** (progressive linear-HDR pyramid bloom), and PQ-space **HDR Adaptive Sharpening (RCAS)**
   - **Diagnostics:** HDR MaxCLL Heatmap
 - `Home`: Open/close the ReShade overlay.
 - `Ctrl + Alt + H`: Toggle HDR presentation on/off live.
