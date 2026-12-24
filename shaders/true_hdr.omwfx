@@ -26,6 +26,12 @@ uniform_float uUiPaperWhiteNits {
     step = 5.0;
 }
 
+uniform_bool uGamma22Decode {
+    display_name = "Gamma 2.2 Decode";
+    description = "ON: Pure Gamma 2.2 decode matching standard Gamma 2.2 displays. OFF: Piecewise sRGB decode.";
+    default = true;
+}
+
 uniform_int uTonemapper {
     header = "Tone Mapping";
     display_name = "Tonemapper (0=Roll-off, 1=GT HDR, 2=Reinhard, 3=AgX, 4=Raw)";
@@ -217,9 +223,11 @@ shared {
         return dot(c, vec3(0.2126, 0.7152, 0.0722));
     }
 
-    vec3 srgb_to_linear_extended(vec3 c)
+    vec3 srgb_to_linear_extended(vec3 c, bool useGamma22)
     {
         vec3 s = max(c, vec3(0.0));
+        if (useGamma22)
+            return pow(s, vec3(2.2));
         vec3 lo = s / 12.92;
         vec3 hi = pow((s + 0.055) / 1.055, vec3(2.4));
         return mix(lo, hi, step(vec3(0.04045), s));
@@ -432,10 +440,10 @@ fragment bloom_down1(target = RT_Bloom1) {
             return;
         }
         vec2 o = omw.rcpResolution * 0.5;
-        vec3 s0 = bloom_prefilter(srgb_to_linear_extended(omw_GetLastShader(omw_TexCoord + vec2(-o.x, -o.y)).rgb));
-        vec3 s1 = bloom_prefilter(srgb_to_linear_extended(omw_GetLastShader(omw_TexCoord + vec2( o.x, -o.y)).rgb));
-        vec3 s2 = bloom_prefilter(srgb_to_linear_extended(omw_GetLastShader(omw_TexCoord + vec2(-o.x,  o.y)).rgb));
-        vec3 s3 = bloom_prefilter(srgb_to_linear_extended(omw_GetLastShader(omw_TexCoord + vec2( o.x,  o.y)).rgb));
+        vec3 s0 = bloom_prefilter(srgb_to_linear_extended(omw_GetLastShader(omw_TexCoord + vec2(-o.x, -o.y)).rgb, uGamma22Decode));
+        vec3 s1 = bloom_prefilter(srgb_to_linear_extended(omw_GetLastShader(omw_TexCoord + vec2( o.x, -o.y)).rgb, uGamma22Decode));
+        vec3 s2 = bloom_prefilter(srgb_to_linear_extended(omw_GetLastShader(omw_TexCoord + vec2(-o.x,  o.y)).rgb, uGamma22Decode));
+        vec3 s3 = bloom_prefilter(srgb_to_linear_extended(omw_GetLastShader(omw_TexCoord + vec2( o.x,  o.y)).rgb, uGamma22Decode));
         float w0 = karis_weight(s0);
         float w1 = karis_weight(s1);
         float w2 = karis_weight(s2);
@@ -504,7 +512,7 @@ fragment hdr_tonemap(rt1 = RT_Bloom1, rt2 = RT_BloomUp2) {
 
     void main()
     {
-        vec3 col = srgb_to_linear_extended(omw_GetLastShader(omw_TexCoord).rgb);
+        vec3 col = srgb_to_linear_extended(omw_GetLastShader(omw_TexCoord).rgb, uGamma22Decode);
         if (uHdrBloom)
         {
             vec3 tight = upsample_tent9(RT_Bloom1, omw_TexCoord, omw.rcpResolution * 2.0);

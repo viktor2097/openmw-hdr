@@ -59,10 +59,8 @@ VSOut VSMain(uint vid : SV_VertexID)
 
 float3 SrgbToLinear(float3 c)
 {
-    c = max(c, 0.0);
-    float3 lo = c / 12.92;
-    float3 hi = pow((c + 0.055) / 1.055, 2.4);
-    return lerp(lo, hi, step(0.04045, c));
+    // Pure Gamma 2.2 decode matching standard Gamma 2.2 displays
+    return pow(max(c, 0.0), 2.2);
 }
 
 float3 Rec709ToRec2020(float3 c)

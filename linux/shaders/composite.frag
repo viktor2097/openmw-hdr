@@ -16,18 +16,13 @@ layout(location = 0) out vec4 outColor;
 
 vec3 srgbToLinear(vec3 s)
 {
-    vec3 c = max(s, vec3(0.0));
-    vec3 lo = c / 12.92;
-    vec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));
-    return mix(lo, hi, step(vec3(0.04045), c));
+    // Pure Gamma 2.2 decode matching standard Gamma 2.2 displays
+    return pow(max(s, vec3(0.0)), vec3(2.2));
 }
 
 vec3 linearToSrgb(vec3 lin)
 {
-    vec3 c = clamp(lin, 0.0, 1.0);
-    vec3 lo = c * 12.92;
-    vec3 hi = 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055;
-    return mix(lo, hi, step(vec3(0.0031308), c));
+    return pow(clamp(lin, 0.0, 1.0), vec3(1.0 / 2.2));
 }
 
 vec3 rec709ToRec2020(vec3 c)
