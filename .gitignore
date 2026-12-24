@@ -1,0 +1,10 @@
+build/
+dist/
+__pycache__/
+*.pyc
+*.log
+*.flag
+*.obj
+*.exp
+*.lib
+*.pdb

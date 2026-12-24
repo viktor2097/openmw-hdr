@@ -1,0 +1,412 @@
+uniform_float uPeakNits {
+    header = "Display Calibration";
+    display_name = "Peak Brightness (Nits)";
+    description = "Monitor peak luminance in nits.";
+    default = 1000.0;
+    min = 200.0;
+    max = 4000.0;
+    step = 20.0;
+}
+
+uniform_float uPaperWhiteNits {
+    display_name = "Scene Paper White (Nits)";
+    description = "Reference diffuse white luminance for the 3D scene (ITU BT.2408 default: 203).";
+    default = 203.0;
+    min = 80.0;
+    max = 500.0;
+    step = 5.0;
+}
+
+uniform_float uUiPaperWhiteNits {
+    display_name = "UI / HUD Brightness (Nits)";
+    description = "Brightness in nits for menus, text, and HUD.";
+    default = 200.0;
+    min = 40.0;
+    max = 600.0;
+    step = 5.0;
+}
+
+uniform_int uTonemapper {
+    header = "Tone Mapping";
+    display_name = "Tonemapper (0=Roll-off, 1=GT HDR, 2=Reinhard, 3=AgX, 4=Raw)";
+    description = "0: Neutral 1:1 midtones with exponential roll-off; 1: Uchimura/GT HDR; 2: Hue-preserving Reinhard; 3: AgX highlight desaturation; 4: Linear clip.";
+    default = 0;
+    min = 0;
+    max = 4;
+    step = 1;
+}
+
+uniform_float uExposure {
+    display_name = "Exposure (EV)";
+    description = "Scene exposure offset in stops.";
+    default = 0.0;
+    min = -3.0;
+    max = 3.0;
+    step = 0.05;
+}
+
+uniform_float uShoulderStart {
+    display_name = "Highlight Roll-off Start";
+    description = "Normalized linear luminance where highlight roll-off begins (modes 0, 1, 3).";
+    default = 0.80;
+    min = 0.25;
+    max = 1.5;
+    step = 0.05;
+}
+
+uniform_float uHighlightBoost {
+    display_name = "HDR Core Highlight Boost";
+    description = "Optional boost applied only above 1.05 linear (true HDR highlight cores).";
+    default = 0.0;
+    min = 0.0;
+    max = 2.0;
+    step = 0.05;
+}
+
+uniform_float uContrast {
+    header = "Color & Grading";
+    display_name = "Contrast";
+    description = "Midtone contrast pivoted at 18% grey (1.0 = neutral).";
+    default = 1.0;
+    min = 0.5;
+    max = 1.5;
+    step = 0.02;
+}
+
+uniform_float uShadowToe {
+    display_name = "Black Floor Offset";
+    description = "Shadow lift/crush offset.";
+    default = 0.0;
+    min = -0.05;
+    max = 0.05;
+    step = 0.002;
+}
+
+uniform_float uSaturation {
+    display_name = "Saturation";
+    description = "Linear-space color saturation (1.0 = neutral).";
+    default = 1.0;
+    min = 0.5;
+    max = 1.6;
+    step = 0.02;
+}
+
+uniform_float uGamutExpand {
+    display_name = "Wide-Gamut Expansion";
+    description = "Post-tonemap chroma expansion into scRGB wide gamut (0.0 = Rec.709).";
+    default = 0.0;
+    min = 0.0;
+    max = 0.5;
+    step = 0.02;
+}
+
+uniform_float uSharpness {
+    header = "Sharpening (HDR RCAS)";
+    display_name = "HDR Adaptive Sharpening (RCAS)";
+    description = "PQ-space contrast-adaptive sharpening (0.0 = off, 1.0 = max). Preserves HDR highlights without clipping or negative ringing.";
+    default = 0.0;
+    min = 0.0;
+    max = 1.0;
+    step = 0.05;
+}
+
+uniform_bool uRcasDenoise {
+    display_name = "RCAS Noise Reduction";
+    description = "Attenuates sharpening on noisy/grainy pixels while keeping edges crisp.";
+    default = true;
+}
+
+uniform_bool uHeatmap {
+    header = "Diagnostics";
+    display_name = "HDR MaxCLL Heatmap";
+    description = "Grey <= paper white, cyan 200-400, green 400-700, yellow/red 700-peak, magenta >= peak.";
+    default = false;
+}
+
+shared {
+    // OpenMW True HDR (MIT License)
+    // PQ-space RCAS sharpening pass derived from AMD FidelityFX FSR 1.0 RCAS
+    // (MIT License, Copyright (c) 2024 Advanced Micro Devices, Inc.).
+
+    float hdr_luma(vec3 c)
+    {
+        return dot(c, vec3(0.2126, 0.7152, 0.0722));
+    }
+
+    vec3 srgb_to_linear_extended(vec3 c)
+    {
+        vec3 s = max(c, vec3(0.0));
+        vec3 lo = s / 12.92;
+        vec3 hi = pow((s + 0.055) / 1.055, vec3(2.4));
+        return mix(lo, hi, step(vec3(0.04045), s));
+    }
+
+    vec3 bt709_to_bt2020(vec3 c)
+    {
+        return vec3(
+            dot(c, vec3(0.6274039, 0.3292830, 0.0433131)),
+            dot(c, vec3(0.0690973, 0.9195404, 0.0113623)),
+            dot(c, vec3(0.0163914, 0.0880133, 0.8955953))
+        );
+    }
+
+    vec3 bt2020_to_bt709(vec3 c)
+    {
+        return vec3(
+            dot(c, vec3( 1.6604910, -0.5876411, -0.0728499)),
+            dot(c, vec3(-0.1245505,  1.1328999, -0.0083494)),
+            dot(c, vec3(-0.0181508, -0.1005789,  1.1187297))
+        );
+    }
+
+    vec3 scrgb_to_pq2020(vec3 scRgb)
+    {
+        vec3 y = clamp(bt709_to_bt2020(scRgb) / 125.0, 0.0, 1.0);
+        const float m1 = 0.1593017578125;
+        const float m2 = 78.84375;
+        const float c1 = 0.8359375;
+        const float c2 = 18.8515625;
+        const float c3 = 18.6875;
+        vec3 ym1 = pow(y, vec3(m1));
+        return pow((c1 + c2 * ym1) / (1.0 + c3 * ym1), vec3(m2));
+    }
+
+    vec3 pq2020_to_scrgb(vec3 pq)
+    {
+        const float invM1 = 1.0 / 0.1593017578125;
+        const float invM2 = 1.0 / 78.84375;
+        const float c1 = 0.8359375;
+        const float c2 = 18.8515625;
+        const float c3 = 18.6875;
+        vec3 pm = pow(clamp(pq, 0.0, 1.0), vec3(invM2));
+        vec3 num = max(pm - vec3(c1), vec3(0.0));
+        vec3 den = max(vec3(c2) - vec3(c3) * pm, vec3(1e-6));
+        return bt2020_to_bt709(pow(num / den, vec3(invM1)) * 125.0);
+    }
+
+    float rolloff_scalar(float x, float shoulder, float peak)
+    {
+        if (x <= shoulder || peak <= shoulder + 1e-4)
+            return min(x, peak);
+        float headroom = peak - shoulder;
+        return shoulder + headroom * (1.0 - exp(-(x - shoulder) / headroom));
+    }
+
+    vec3 tonemap_rolloff(vec3 c, float shoulder, float peak)
+    {
+        float y = max(hdr_luma(c), 1e-6);
+        float yMapped = rolloff_scalar(y, shoulder, peak);
+        vec3 byLuma = c * (yMapped / y);
+        vec3 byChan = vec3(
+            rolloff_scalar(c.r, shoulder, peak),
+            rolloff_scalar(c.g, shoulder, peak),
+            rolloff_scalar(c.b, shoulder, peak)
+        );
+        float desat = clamp((y - shoulder) / max(peak, 1.0), 0.0, 0.55);
+        return mix(byLuma, byChan, desat);
+    }
+
+    // Uchimura / Gran Turismo HDR curve (CEDEC 2017)
+    float gt_scalar(float x, float P, float a, float m, float l, float c, float b)
+    {
+        float l0 = ((P - m) * l) / a;
+        float S0 = m + l0;
+        float S1 = m + a * l0;
+        float C2 = (a * P) / max(P - S1, 1e-4);
+        float CP = -C2 / P;
+
+        float w0 = 1.0 - smoothstep(0.0, m, x);
+        float w2 = step(m + l0, x);
+        float w1 = 1.0 - w0 - w2;
+
+        float T = m * pow(max(x / m, 0.0), c) + b;
+        float L = m + a * (x - m);
+        float S = P - (P - S1) * exp(CP * (x - S0));
+        return T * w0 + L * w1 + S * w2;
+    }
+
+    vec3 tonemap_gt_hdr(vec3 col, float shoulder, float peak)
+    {
+        float P = max(peak, 1.05);
+        float m = 0.22;
+        float l = clamp(shoulder * 0.45, 0.15, 0.65);
+        vec3 byChan = vec3(
+            gt_scalar(max(col.r, 0.0), P, 1.0, m, l, 1.25, 0.0),
+            gt_scalar(max(col.g, 0.0), P, 1.0, m, l, 1.25, 0.0),
+            gt_scalar(max(col.b, 0.0), P, 1.0, m, l, 1.25, 0.0)
+        );
+        float y = max(hdr_luma(col), 1e-6);
+        vec3 byLuma = col * (gt_scalar(y, P, 1.0, m, l, 1.25, 0.0) / y);
+        float blend = clamp((y - m) / max(P * 0.8, 1.0), 0.15, 0.65);
+        return mix(byLuma, byChan, blend);
+    }
+
+    vec3 tonemap_reinhard_hdr(vec3 c, float peak)
+    {
+        float y = max(hdr_luma(c), 1e-6);
+        float p = max(peak, 1.0);
+        return c * (((y * p) / (y + p)) / y);
+    }
+
+    vec3 tonemap_agx_hdr(vec3 c, float shoulder, float peak)
+    {
+        mat3 inset = mat3(
+            0.85662715, 0.13731897, 0.11189821,
+            0.09512124, 0.76124199, 0.07679942,
+            0.04825161, 0.10143904, 0.81130237
+        );
+        mat3 outset = mat3(
+            1.213490, -0.194538, -0.148935,
+            -0.141913, 1.351080, -0.108297,
+            -0.054565, -0.157438, 1.255700
+        );
+        vec3 v = max(inset * max(c, vec3(0.0)), vec3(0.0));
+        v = vec3(
+            rolloff_scalar(v.r, shoulder, peak),
+            rolloff_scalar(v.g, shoulder, peak),
+            rolloff_scalar(v.b, shoulder, peak)
+        );
+        return max(outset * v, vec3(0.0));
+    }
+
+    // Desaturates toward luminance only when an individual RGB channel exceeds peak.
+    vec3 protect_peak_channels(vec3 c, float peak)
+    {
+        float m = max(max(c.r, c.g), c.b);
+        if (m <= peak)
+            return c;
+        float y = clamp(hdr_luma(c), 0.0, peak);
+        float t = clamp((peak - y) / max(m - y, 1e-5), 0.0, 1.0);
+        return mix(vec3(y), c, t);
+    }
+
+    vec3 nit_heatmap(float nits, float paperWhite, float peak)
+    {
+        if (nits <= paperWhite)
+            return vec3(clamp(nits / max(paperWhite, 1.0), 0.0, 1.0) * 0.45);
+        if (nits < 400.0)
+            return mix(vec3(0.0, 0.6, 0.9), vec3(0.0, 0.9, 0.4), (nits - paperWhite) / max(400.0 - paperWhite, 1.0));
+        if (nits < 700.0)
+            return mix(vec3(0.0, 0.9, 0.4), vec3(0.95, 0.9, 0.0), (nits - 400.0) / 300.0);
+        if (nits < peak * 0.96)
+            return mix(vec3(0.95, 0.9, 0.0), vec3(1.0, 0.15, 0.05), clamp((nits - 700.0) / max(peak * 0.96 - 700.0, 1.0), 0.0, 1.0));
+        return vec3(1.0, 0.0, 1.0);
+    }
+}
+
+fragment hdr_tonemap {
+    omw_In vec2 omw_TexCoord;
+
+    void main()
+    {
+        vec3 col = srgb_to_linear_extended(omw_GetLastShader(omw_TexCoord).rgb);
+        col *= exp2(uExposure);
+        col = max(col + vec3(uShadowToe), vec3(0.0));
+        col = pow(max(col / 0.18, vec3(0.0)), vec3(uContrast)) * 0.18;
+
+        if (uHighlightBoost > 0.001)
+        {
+            float y = hdr_luma(col);
+            float excess = max(y - 1.05, 0.0);
+            col *= 1.0 + uHighlightBoost * pow(excess, 1.5);
+        }
+
+        float yPre = hdr_luma(col);
+        col = max(mix(vec3(yPre), col, uSaturation), vec3(0.0));
+
+        float peakRatio = max(uPeakNits / max(uPaperWhiteNits, 1.0), 1.0);
+        if (uTonemapper == 0)
+            col = tonemap_rolloff(col, uShoulderStart, peakRatio);
+        else if (uTonemapper == 1)
+            col = tonemap_gt_hdr(col, uShoulderStart, peakRatio);
+        else if (uTonemapper == 2)
+            col = tonemap_reinhard_hdr(col, peakRatio);
+        else if (uTonemapper == 3)
+            col = tonemap_agx_hdr(col, uShoulderStart, peakRatio);
+        else
+            col = min(col, vec3(peakRatio));
+
+        if (uGamutExpand > 0.001)
+        {
+            float yPost = hdr_luma(col);
+            col = max(vec3(yPost) + (col - vec3(yPost)) * (1.0 + uGamutExpand), vec3(-0.25 * yPost));
+        }
+
+        col = protect_peak_channels(col, peakRatio);
+
+        // Output linear Rec.709 scRGB (1.0 = 80 nits) to OpenMW's FP16 ping-pong target.
+        omw_FragColor = vec4(col * (uPaperWhiteNits / 80.0), 1.0);
+    }
+}
+
+fragment hdr_rcas {
+    omw_In vec2 omw_TexCoord;
+
+    void main()
+    {
+        // Marker matched by openmw_true_hdr.addon64 to split the 3D HDR scene from MyGUI.
+        const float OPENMW_TRUE_HDR_OUTPUT_PASS = 1.0;
+
+        vec3 scRgb = omw_GetLastPass(omw_TexCoord).rgb;
+
+        if (uSharpness > 0.001)
+        {
+            vec2 px = omw.rcpResolution;
+            vec3 e = scrgb_to_pq2020(scRgb);
+            vec3 b = scrgb_to_pq2020(omw_GetLastPass(omw_TexCoord + vec2(0.0, -px.y)).rgb);
+            vec3 d = scrgb_to_pq2020(omw_GetLastPass(omw_TexCoord + vec2(-px.x, 0.0)).rgb);
+            vec3 f = scrgb_to_pq2020(omw_GetLastPass(omw_TexCoord + vec2( px.x, 0.0)).rgb);
+            vec3 h = scrgb_to_pq2020(omw_GetLastPass(omw_TexCoord + vec2(0.0,  px.y)).rgb);
+
+            vec3 mn4 = min(min(b, d), min(f, h));
+            vec3 mx4 = max(max(b, d), max(f, h));
+
+            vec3 hitMin = min(mn4, e) / max(4.0 * mx4, vec3(1e-5));
+            vec3 hitMax = (vec3(1.0) - max(mx4, e)) / min(4.0 * mn4 - vec3(4.0), vec3(-1e-5));
+            vec3 lobeRGB = max(-hitMin, hitMax);
+
+            const float kRcasLimit = 0.1875; // 0.25 - 1/16
+            float lobe = max(-kRcasLimit, min(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), 0.0));
+            lobe *= clamp(uSharpness, 0.0, 1.0);
+
+            if (uRcasDenoise)
+            {
+                float bL = b.b * 0.5 + (b.r * 0.5 + b.g);
+                float dL = d.b * 0.5 + (d.r * 0.5 + d.g);
+                float eL = e.b * 0.5 + (e.r * 0.5 + e.g);
+                float fL = f.b * 0.5 + (f.r * 0.5 + f.g);
+                float hL = h.b * 0.5 + (h.r * 0.5 + h.g);
+
+                float nz = 0.25 * (bL + dL + fL + hL) - eL;
+                float rangeL = max(max(max(bL, dL), max(fL, hL)), eL)
+                             - min(min(min(bL, dL), min(fL, hL)), eL);
+                nz = clamp(abs(nz) / max(rangeL, 1e-5), 0.0, 1.0);
+                lobe *= -0.5 * nz + 1.0;
+            }
+
+            float rcpL = 1.0 / (4.0 * lobe + 1.0);
+            vec3 outPq = clamp((lobe * (b + d + f + h) + e) * rcpL, 0.0, 1.0);
+            scRgb = pq2020_to_scrgb(outPq);
+            if (uGamutExpand <= 0.001)
+                scRgb = max(scRgb, vec3(0.0));
+            scRgb = protect_peak_channels(scRgb, uPeakNits / 80.0);
+        }
+
+        scRgb *= OPENMW_TRUE_HDR_OUTPUT_PASS;
+
+        if (uHeatmap)
+        {
+            float outNits = max(max(scRgb.r, scRgb.g), scRgb.b) * 80.0;
+            scRgb = nit_heatmap(outNits, uPaperWhiteNits, uPeakNits) * (uPaperWhiteNits / 80.0);
+        }
+
+        omw_FragColor = vec4(scRgb, uUiPaperWhiteNits);
+    }
+}
+
+technique {
+    description = "Native HDR output + optional PQ-space HDR RCAS sharpening for OpenMW 0.51.0. Place last in the shader chain.";
+    version = "1.3";
+    author = "openmw-true-hdr";
+    passes = hdr_tonemap, hdr_rcas;
+}
