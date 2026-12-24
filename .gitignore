@@ -1,5 +1,6 @@
 build/
 dist/
+linux/src/generated/
 __pycache__/
 *.pyc
 *.log

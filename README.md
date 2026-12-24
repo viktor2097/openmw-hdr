@@ -57,6 +57,7 @@ Diagnostics are written to `openmw_hdr.log` next to `openmw.exe`.
 
 ## Building from Source
 
+### Windows (ReShade Add-on)
 Requires Visual Studio 2022+ x64 C++ Build Tools.
 
 ```powershell
@@ -64,6 +65,17 @@ Requires Visual Studio 2022+ x64 C++ Build Tools.
 ```
 
 Outputs are staged in `dist/`.
+
+### Linux / Steam Deck OLED (Experimental `LD_PRELOAD`)
+No ReShade required — bridges OpenMW's OpenGL 16-bit float output directly to a native Vulkan HDR10 / scRGB swapchain (supports Gamescope and Wayland HDR compositors). See [linux/LINUX_README.txt](linux/LINUX_README.txt) for launch instructions (`gamescope --hdr-enabled -- env LD_PRELOAD=... openmw` or `ENABLE_HDR_WSI=1 SDL_VIDEODRIVER=wayland LD_PRELOAD=... openmw`).
+
+Requires `g++`, `glslang-tools`, `libvulkan-dev`, `libx11-dev`, `libwayland-dev`, `libgl-dev`, `libegl-dev`:
+
+```bash
+bash linux/build.sh
+```
+
+Outputs are staged in `dist/linux/`.
 
 ## License & Third-Party Notices
 

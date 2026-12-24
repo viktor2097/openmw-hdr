@@ -1,0 +1,34 @@
+{
+  global:
+    glXMakeCurrent;
+    glXMakeContextCurrent;
+    glXDestroyContext;
+    glXSwapBuffers;
+    glXGetProcAddress;
+    glXGetProcAddressARB;
+    wl_egl_window_create;
+    wl_egl_window_resize;
+    wl_egl_window_destroy;
+    eglGetDisplay;
+    eglGetPlatformDisplay;
+    eglCreateWindowSurface;
+    eglMakeCurrent;
+    eglDestroyContext;
+    eglSwapBuffers;
+    eglGetProcAddress;
+    glTexImage2D;
+    glTexStorage2D;
+    glRenderbufferStorage;
+    glRenderbufferStorageMultisample;
+    glBindFramebuffer;
+    glShaderSource;
+    glAttachShader;
+    glLinkProgram;
+    glUseProgram;
+    glDeleteProgram;
+    glDeleteShader;
+    glDrawArrays;
+    glDrawElements;
+  local:
+    *;
+};
