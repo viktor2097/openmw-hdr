@@ -335,7 +335,7 @@ namespace
                     omwhdr::LogInfo("[Linux] Auto-selected SDL_VIDEODRIVER=wayland for native Wayland HDR.");
                 }
             }
-            omwhdr::LogInfo("OpenMW True HDR Linux LD_PRELOAD loaded (v1.4.2-exp SDL2, Enabled=%d, EmissiveBoost=%.2fx)",
+            omwhdr::LogInfo("OpenMW True HDR Linux LD_PRELOAD loaded (v1.5.0 SDL2, Enabled=%d, EmissiveBoost=%.2fx)",
                 cfg.enabled ? 1 : 0, cfg.emissiveHdrBoost);
         }
     }

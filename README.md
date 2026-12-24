@@ -1,19 +1,15 @@
 # openmw-hdr
 
-Native HDR ReShade 6+ add-on for OpenMW (0.49+ / 0.50 / 0.51 / 0.52) on Windows x64 (NVIDIA, AMD, and Intel).
+Native HDR (scRGB / HDR10) for OpenMW (0.49 - 0.52+) on **Windows x64** (ReShade 6+ add-on) and **Linux / Steam Deck OLED** (`LD_PRELOAD` Vulkan HDR10/scRGB bridge, no ReShade needed).
 
 **[Live Interactive HDR10 vs. Stock SDR Comparison](https://openmw-true-hdr.viktor-f14.workers.dev)** *(open in Chrome, Edge, or Safari on an HDR display)*
 
-Upgrades OpenMW's internal 8-bit scene and post-processing framebuffers to 16-bit float (`GL_RGBA16F`), splits MyGUI into a separate sRGB overlay at configurable paper-white luminance, runs ReShade `.fx` shaders directly in 16-bit float scRGB, and presents linear scRGB or HDR10 via DirectComposition + DXGI.
-
-## Requirements
-
-- Windows 10/11 (x64) with an HDR display
-- OpenMW 0.49+ (x64; tested on 0.51.0 and 0.52.0, compatible with 0.49–0.52+)
-- **ReShade 6.0+ with full Add-on Support** installed for `openmw.exe` (OpenGL)
-- Windows HDR enabled in Display Settings (`Win + Alt + B`)
+Upgrades OpenMW's internal 8-bit scene and post-processing framebuffers to 16-bit float (`GL_RGBA16F`), splits MyGUI into a separate sRGB overlay at configurable paper-white luminance, and presents native HDR10 or scRGB to your display.
 
 ## Installation
+
+### Windows (ReShade 6+ Add-on)
+Requirements: Windows 10/11 (x64), HDR monitor with Windows HDR enabled (`Win + Alt + B`), OpenMW 0.49 - 0.52+ (x64), and **ReShade 6.0+ with full Add-on Support** (OpenGL).
 
 1. Install **ReShade 6.0+ (with full Add-on Support)** targeting `openmw.exe` using the **OpenGL** API.
 2. Copy `openmw_true_hdr.addon64` and `openmw_hdr.ini` into your OpenMW directory (next to `openmw.exe`).
@@ -30,6 +26,16 @@ Upgrades OpenMW's internal 8-bit scene and post-processing framebuffers to 16-bi
 5. Launch OpenMW, press `F2`, ensure `true_hdr` is **last** in your active shader chain, and set **Peak Brightness (Nits)** to your display's peak luminance.
 
 ReShade `.fx` shaders run directly on the 16-bit float scRGB HDR buffer, and Lilium's HDR Analysis / HDR shaders work out of the box.
+
+### Linux / Steam Deck OLED (`LD_PRELOAD`, no ReShade needed)
+Requirements: x86_64 Linux (glibc 2.38+, e.g. SteamOS 3.5+, Arch / CachyOS, Ubuntu 24.04+, Fedora 39+), HDR display with Wayland HDR (KDE Plasma 6+, Hyprland, GNOME 48+) or Gamescope, OpenMW 0.49 - 0.52+ (native or Flatpak).
+
+1. Download and extract `openmw-hdr-linux-*.tar.gz` from [Releases](https://github.com/viktor2097/openmw-hdr/releases).
+2. Run `./install.sh` inside the extracted folder (installs `libopenmw_true_hdr.so` + `true_hdr.omwfx`, updates `settings.cfg` for both native and Flatpak OpenMW, and adds an **OpenMW (True HDR)** app menu launcher).
+3. Enable HDR in your desktop display settings (or right-click **OpenMW (True HDR)** -> **Add to Steam** on Steam Deck OLED for Game Mode) and launch.
+4. Press `F2` in-game and set **Peak Brightness (Nits)** for your display (Steam Deck OLED: `1000`).
+
+See [linux/LINUX_README.txt](linux/LINUX_README.txt) for manual launch commands and troubleshooting.
 
 ## Controls
 
@@ -67,7 +73,7 @@ Requires Visual Studio 2022+ x64 C++ Build Tools.
 Outputs are staged in `dist/`.
 
 ### Linux / Steam Deck OLED (`LD_PRELOAD`)
-No ReShade required — bridges OpenMW's OpenGL 16-bit float output directly to a native Vulkan HDR10 / scRGB swapchain via SDL2 interception (supports native Wayland HDR compositors like KDE Plasma 6 and Gamescope / SteamOS). Run `./install.sh` from the extracted Linux release archive for one-click setup, or see [linux/LINUX_README.txt](linux/LINUX_README.txt) for manual launch instructions.
+No ReShade required. Bridges OpenMW's OpenGL 16-bit float output directly to a native Vulkan HDR10 / scRGB swapchain via SDL2 interception (supports native Wayland HDR compositors like KDE Plasma 6 and Gamescope / SteamOS). Run `./install.sh` from the extracted Linux release archive for one-click setup, or see [linux/LINUX_README.txt](linux/LINUX_README.txt) for manual launch instructions.
 
 Requires `g++`, `glslang-tools`, `libvulkan-dev`, `libgl-dev`:
 
