@@ -23,10 +23,12 @@ namespace omwhdr
     {
         bool enabled = true;
         bool upgradeSceneFbos = true;
-        bool allowTearing = true;
+        bool allowTearing = false;
+        bool allowSoftwareVulkan = false;
         bool debugLog = false;
         float uiPaperWhiteNits = 200.0f;
         float fallbackSdrPaperWhiteNits = 200.0f;
+        float hdrMaxLuminanceNits = 1000.0f;
         float emissiveHdrBoost = 1.5f;
         OutputMode outputMode = OutputMode::Auto;
         TransferMode transferMode = TransferMode::Auto;

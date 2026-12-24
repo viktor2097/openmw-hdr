@@ -46,6 +46,12 @@ namespace omwhdr
             return fallback;
         }
 
+        bool PathExistsNoThrow(const std::filesystem::path& p)
+        {
+            std::error_code ec;
+            return std::filesystem::exists(p, ec) && !ec;
+        }
+
         std::filesystem::path GetLogPath()
         {
             if (const char* envLog = std::getenv("OPENMW_HDR_LOG"); envLog && envLog[0])
@@ -60,7 +66,8 @@ namespace omwhdr
             {
                 auto p = GetLogPath();
                 std::error_code ec;
-                std::filesystem::create_directories(p.parent_path(), ec);
+                if (p.has_parent_path())
+                    std::filesystem::create_directories(p.parent_path(), ec);
                 g_logFile = std::fopen(p.c_str(), "w");
             }
             if (!g_logFile)
@@ -80,11 +87,12 @@ namespace omwhdr
         void WriteDefaultIni(const std::filesystem::path& path)
         {
             std::error_code ec;
-            std::filesystem::create_directories(path.parent_path(), ec);
+            if (path.has_parent_path())
+                std::filesystem::create_directories(path.parent_path(), ec);
             std::ofstream out(path, std::ios::binary);
             if (!out)
                 return;
-            out << "# OpenMW True HDR (Linux) configuration\n\n"
+            out << "# OpenMW True HDR (Linux / Steam Deck OLED) configuration\n\n"
                 << "[HDR]\n"
                 << "Enabled = true\n"
                 << "UpgradeSceneFBOs = true\n"
@@ -94,9 +102,11 @@ namespace omwhdr
                 << "TransferMode = auto\n"
                 << "UiPaperWhiteNits = 200.0\n"
                 << "FallbackSdrPaperWhiteNits = 200.0\n"
+                << "HdrMaxLuminanceNits = 1000.0\n"
                 << "# Boost for full-emissive light surfaces when enabled in F2 (1.5 = recommended)\n"
                 << "EmissiveHdrBoost = 1.5\n"
-                << "AllowTearing = true\n"
+                << "AllowTearing = false\n"
+                << "AllowSoftwareVulkan = false\n"
                 << "DebugLog = false\n";
         }
     }
@@ -110,7 +120,9 @@ namespace omwhdr
         Dl_info info{};
         if (dladdr(reinterpret_cast<const void*>(&GetConfigDirectory), &info) && info.dli_fname)
             return std::filesystem::path(info.dli_fname).parent_path();
-        return std::filesystem::current_path();
+        std::error_code ec;
+        auto cwd = std::filesystem::current_path(ec);
+        return ec ? std::filesystem::path("/tmp") : cwd;
     }
 
     void InitLogging(bool verbose)
@@ -163,18 +175,27 @@ namespace omwhdr
         }
         else
         {
-            Dl_info info{};
-            if (dladdr(reinterpret_cast<const void*>(&LoadOrCreateConfig), &info) && info.dli_fname)
+            // Prefer user config in ~/.config/openmw/openmw_hdr.ini over shipped default beside .so.
+            auto userIni = GetConfigDirectory() / "openmw_hdr.ini";
+            if (PathExistsNoThrow(userIni))
             {
-                auto besideSo = std::filesystem::path(info.dli_fname).parent_path() / "openmw_hdr.ini";
-                if (std::filesystem::exists(besideSo))
-                    iniPath = besideSo;
+                iniPath = userIni;
             }
-            if (iniPath.empty())
-                iniPath = GetConfigDirectory() / "openmw_hdr.ini";
+            else
+            {
+                Dl_info info{};
+                if (dladdr(reinterpret_cast<const void*>(&LoadOrCreateConfig), &info) && info.dli_fname)
+                {
+                    auto besideSo = std::filesystem::path(info.dli_fname).parent_path() / "openmw_hdr.ini";
+                    if (PathExistsNoThrow(besideSo))
+                        iniPath = besideSo;
+                }
+                if (iniPath.empty())
+                    iniPath = userIni;
+            }
         }
 
-        if (!std::filesystem::exists(iniPath))
+        if (!PathExistsNoThrow(iniPath))
             WriteDefaultIni(iniPath);
 
         std::ifstream in(iniPath);
@@ -196,6 +217,7 @@ namespace omwhdr
             if (key == "enabled") cfg.enabled = ParseBool(val, cfg.enabled);
             else if (key == "upgradescenefbos") cfg.upgradeSceneFbos = ParseBool(val, cfg.upgradeSceneFbos);
             else if (key == "allowtearing") cfg.allowTearing = ParseBool(val, cfg.allowTearing);
+            else if (key == "allowsoftwarevulkan") cfg.allowSoftwareVulkan = ParseBool(val, cfg.allowSoftwareVulkan);
             else if (key == "debuglog") cfg.debugLog = ParseBool(val, cfg.debugLog);
             else if (key == "uipaperwhitenits")
             {
@@ -204,6 +226,10 @@ namespace omwhdr
             else if (key == "fallbacksdrpaperwhitenits")
             {
                 try { cfg.fallbackSdrPaperWhiteNits = std::clamp(std::stof(val), 40.0f, 1000.0f); } catch (...) {}
+            }
+            else if (key == "hdrmaxluminancenits")
+            {
+                try { cfg.hdrMaxLuminanceNits = std::clamp(std::stof(val), 200.0f, 10000.0f); } catch (...) {}
             }
             else if (key == "emissivehdrboost")
             {

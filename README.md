@@ -9,7 +9,7 @@ Upgrades OpenMW's internal 8-bit scene and post-processing framebuffers to 16-bi
 ## Requirements
 
 - Windows 10/11 (x64) with an HDR display
-- OpenMW 0.49+ (x64; tested on 0.51.0, compatible with 0.49–0.52+)
+- OpenMW 0.49+ (x64; tested on 0.51.0 and 0.52.0, compatible with 0.49–0.52+)
 - **ReShade 6.0+ with full Add-on Support** installed for `openmw.exe` (OpenGL)
 - Windows HDR enabled in Display Settings (`Win + Alt + B`)
 
@@ -66,16 +66,16 @@ Requires Visual Studio 2022+ x64 C++ Build Tools.
 
 Outputs are staged in `dist/`.
 
-### Linux / Steam Deck OLED (Experimental `LD_PRELOAD`)
-No ReShade required — bridges OpenMW's OpenGL 16-bit float output directly to a native Vulkan HDR10 / scRGB swapchain (supports Gamescope and Wayland HDR compositors). See [linux/LINUX_README.txt](linux/LINUX_README.txt) for launch instructions (`gamescope --hdr-enabled -- env LD_PRELOAD=... openmw` or `ENABLE_HDR_WSI=1 SDL_VIDEODRIVER=wayland LD_PRELOAD=... openmw`).
+### Linux / Steam Deck OLED (`LD_PRELOAD`)
+No ReShade required — bridges OpenMW's OpenGL 16-bit float output directly to a native Vulkan HDR10 / scRGB swapchain via SDL2 interception (supports native Wayland HDR compositors like KDE Plasma 6 and Gamescope / SteamOS). Run `./install.sh` from the extracted Linux release archive for one-click setup, or see [linux/LINUX_README.txt](linux/LINUX_README.txt) for manual launch instructions.
 
-Requires `g++`, `glslang-tools`, `libvulkan-dev`, `libx11-dev`, `libwayland-dev`, `libgl-dev`, `libegl-dev`:
+Requires `g++`, `glslang-tools`, `libvulkan-dev`, `libgl-dev`:
 
 ```bash
 bash linux/build.sh
 ```
 
-Outputs are staged in `dist/linux/`.
+Outputs are staged in `dist/linux/` (including `install.sh`).
 
 ## License & Third-Party Notices
 

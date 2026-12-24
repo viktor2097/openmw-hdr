@@ -50,6 +50,19 @@ vec3 linearToPq(vec3 y)
     return pow((c1 + c2 * ym1) / (1.0 + c3 * ym1), vec3(m2));
 }
 
+// Smooth luminance-preserving highlight roll-off for HDR->SDR fallback.
+vec3 sdrSoftRolloff(vec3 lin)
+{
+    vec3 c = max(lin, vec3(0.0));
+    float peak = max(c.r, max(c.g, c.b));
+    const float shoulder = 0.85;
+    if (peak <= shoulder)
+        return c;
+    float excess = peak - shoulder;
+    float compressed = shoulder + (1.0 - shoulder) * (excess / (excess + (1.0 - shoulder)));
+    return c * (compressed / max(peak, 1e-6));
+}
+
 void main()
 {
     vec4 rawScene = texture(uSceneTex, inUv);
@@ -73,6 +86,11 @@ void main()
             vec3 uiLinear = srgbToLinear(uiStraight) * (uiNits / 80.0);
             finalScRgb = finalScRgb * (1.0 - a) + uiLinear * a;
         }
+        else if (max(ui.r, max(ui.g, ui.b)) > 0.001)
+        {
+            // Additive-only UI elements with zero alpha
+            finalScRgb += srgbToLinear(clamp(ui.rgb, 0.0, 1.0)) * (uiNits / 80.0);
+        }
     }
 
     if (pc.outMode == 1u)
@@ -82,8 +100,17 @@ void main()
     }
     else if (pc.outMode == 2u)
     {
-        // SDR fallback: normalize paper white (203 nits -> 1.0) and encode sRGB.
-        outColor = vec4(linearToSrgb(finalScRgb / (203.0 / 80.0)), 1.0);
+        // SDR fallback: keep pure SDR white exact (ffffff), soft roll-off only for linear HDR peaks.
+        if (pc.sceneIsLinearHdr != 0u)
+        {
+            vec3 norm = finalScRgb / (203.0 / 80.0);
+            outColor = vec4(linearToSrgb(sdrSoftRolloff(norm)), 1.0);
+        }
+        else
+        {
+            vec3 norm = finalScRgb / max(pc.fallbackSdrNits / 80.0, 1e-4);
+            outColor = vec4(linearToSrgb(norm), 1.0);
+        }
     }
     else
     {

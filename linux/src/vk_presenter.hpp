@@ -7,12 +7,22 @@
 #include <vector>
 
 #define VK_NO_PROTOTYPES
-#define VK_USE_PLATFORM_XLIB_KHR
-#define VK_USE_PLATFORM_WAYLAND_KHR
 #include <vulkan/vulkan.h>
+
+struct SDL_Window;
 
 namespace omwhdr
 {
+    using PfnSdlVulkanGetInstanceExtensions = int (*)(SDL_Window*, unsigned int*, const char**);
+    using PfnSdlVulkanCreateSurface = int (*)(SDL_Window*, VkInstance, VkSurfaceKHR*);
+
+    struct SdlVulkanTarget
+    {
+        SDL_Window* window = nullptr;
+        PfnSdlVulkanGetInstanceExtensions getInstanceExtensions = nullptr;
+        PfnSdlVulkanCreateSurface createSurface = nullptr;
+    };
+
     struct GlInteropProcs
     {
         void (*glGenTextures)(GLsizei, GLuint*) = nullptr;
@@ -21,15 +31,21 @@ namespace omwhdr
         void (*glTexParameteri)(GLenum, GLenum, GLint) = nullptr;
         void (*glGetIntegerv)(GLenum, GLint*) = nullptr;
         const GLubyte* (*glGetString)(GLenum) = nullptr;
+        const GLubyte* (*glGetStringi)(GLenum, GLuint) = nullptr;
         GLenum (*glGetError)() = nullptr;
         void (*glFlush)() = nullptr;
         void (*glFinish)() = nullptr;
         void (*glReadPixels)(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void*) = nullptr;
+        void (*glPixelStorei)(GLenum, GLint) = nullptr;
+        GLboolean (*glIsEnabled)(GLenum) = nullptr;
+        void (*glEnable)(GLenum) = nullptr;
+        void (*glDisable)(GLenum) = nullptr;
 
         void (*glGenFramebuffers)(GLsizei, GLuint*) = nullptr;
         void (*glDeleteFramebuffers)(GLsizei, const GLuint*) = nullptr;
         void (*glBindFramebuffer)(GLenum, GLuint) = nullptr;
         void (*glFramebufferTexture2D)(GLenum, GLenum, GLenum, GLuint, GLint) = nullptr;
+        GLenum (*glCheckFramebufferStatus)(GLenum) = nullptr;
         void (*glBlitFramebuffer)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum) = nullptr;
 
         void (*glGenBuffers)(GLsizei, GLuint*) = nullptr;
@@ -53,22 +69,6 @@ namespace omwhdr
         void (*glWaitSemaphoreEXT)(GLuint, GLuint, const GLuint*, GLuint, const GLuint*, const GLenum*) = nullptr;
     };
 
-    enum class LinuxWindowType
-    {
-        Unset,
-        Xlib,
-        Wayland
-    };
-
-    struct LinuxWindowTarget
-    {
-        LinuxWindowType type = LinuxWindowType::Unset;
-        Display* xDisplay = nullptr;
-        Window xWindow = 0;
-        wl_display* wlDisplay = nullptr;
-        wl_surface* wlSurface = nullptr;
-    };
-
     enum class VkTransferBackend
     {
         Unset,
@@ -85,8 +85,24 @@ namespace omwhdr
         VkHdrPresenter(const VkHdrPresenter&) = delete;
         VkHdrPresenter& operator=(const VkHdrPresenter&) = delete;
 
-        bool Initialize(const LinuxWindowTarget& target, int width, int height, const GlInteropProcs& gl, const Config& cfg);
-        bool Resize(int width, int height, const GlInteropProcs& gl, const Config& cfg);
+        // Full surface + present + format probe before committing to SDL_WINDOW_VULKAN (fixes B3).
+        static bool ProbeVulkanSurfaceSupport(const SdlVulkanTarget& target, bool allowSoftwareVulkan);
+
+        bool Initialize(
+            const SdlVulkanTarget& target,
+            int width,
+            int height,
+            int swapInterval,
+            const GlInteropProcs& gl,
+            const Config& cfg);
+
+        bool Resize(
+            int width,
+            int height,
+            int swapInterval,
+            const GlInteropProcs& gl,
+            const Config& cfg);
+
         void Shutdown(const GlInteropProcs* gl);
 
         bool Present(
@@ -98,9 +114,12 @@ namespace omwhdr
             const Config& cfg);
 
         bool IsInitialized() const { return mInitialized; }
+        bool IsSwapchainValid() const { return mInitialized && mSwapchainValid && mSwapchain != VK_NULL_HANDLE; }
         bool IsHdrSwapchain() const { return mOutMode != 2; }
+        SDL_Window* TargetWindow() const { return mTarget.window; }
         int Width() const { return mWidth; }
         int Height() const { return mHeight; }
+        int SwapInterval() const { return mSwapInterval; }
         const char* BackendName() const;
 
     private:
@@ -116,28 +135,40 @@ namespace omwhdr
         };
 
         bool LoadVulkanLibrary();
-        bool CreateInstanceAndSurface(const LinuxWindowTarget& target);
+        bool CreateInstanceAndSurface(const SdlVulkanTarget& target);
         bool SelectPhysicalDeviceAndCreateDevice(const GlInteropProcs& gl);
-        bool CreateSwapchainAndRenderPass(int width, int height, const Config& cfg);
+        bool CreateSwapchainAndRenderPass(int width, int height, int swapInterval, const Config& cfg);
         void DestroySwapchain();
         bool CreatePipeline();
         bool CreateTransferResources(int width, int height, const GlInteropProcs& gl, const Config& cfg);
         void DestroyTransferResources(const GlInteropProcs* gl);
+        bool TransitionExternalImagesInitialLayout();
+        bool TransitionPboImagesInitialLayout();
+        bool RecreateInFlightFenceSignaled();
 
-        bool CreateSharedImage(int w, int h, VkFormat vkFmt, GLenum glInternalFmt, bool externalFd, SharedImage& out, const GlInteropProcs& gl);
+        bool CreateSharedImage(
+            int w,
+            int h,
+            VkFormat vkFmt,
+            GLenum glInternalFmt,
+            bool externalFd,
+            SharedImage& out,
+            const GlInteropProcs& gl);
         void DestroySharedImage(SharedImage& img, const GlInteropProcs* gl);
         uint32_t FindMemoryType(uint32_t typeBits, VkMemoryPropertyFlags props) const;
 
         bool TransferFrame(const GlInteropProcs& gl, GLuint sceneFbo, GLuint uiFbo, bool hasUiOverlay);
-        bool RenderAndPresent(bool sceneIsLinearHdr, bool hasUiOverlay, const Config& cfg);
 
         void* mVkLib = nullptr;
         struct VkProcs* mVk = nullptr;
 
-        LinuxWindowTarget mTarget{};
+        SdlVulkanTarget mTarget{};
         int mWidth = 0;
         int mHeight = 0;
+        int mSwapInterval = 1;
         bool mInitialized = false;
+        bool mSwapchainValid = false;
+        bool mGlUuidMatched = false;
         VkTransferBackend mBackend = VkTransferBackend::Unset;
         uint32_t mOutMode = 0; // 0 = scRGB, 1 = HDR10 PQ, 2 = SDR
 
@@ -156,6 +187,7 @@ namespace omwhdr
         std::vector<VkImage> mSwapImages;
         std::vector<VkImageView> mSwapViews;
         std::vector<VkFramebuffer> mSwapFramebuffers;
+        std::vector<VkSemaphore> mRenderDoneSems;
 
         VkRenderPass mRenderPass = VK_NULL_HANDLE;
         VkDescriptorSetLayout mDescLayout = VK_NULL_HANDLE;
@@ -168,13 +200,11 @@ namespace omwhdr
         VkCommandPool mCmdPool = VK_NULL_HANDLE;
         VkCommandBuffer mCmdBuf = VK_NULL_HANDLE;
         VkSemaphore mImageAvailSem = VK_NULL_HANDLE;
-        VkSemaphore mRenderDoneSem = VK_NULL_HANDLE;
         VkFence mInFlightFence = VK_NULL_HANDLE;
 
         // Shared / staged scene & UI images
         SharedImage mSceneImg{};
         SharedImage mUiImg{};
-        bool mImagesInitializedLayout = false;
 
         // Optional external semaphore GL -> VK sync
         bool mUseExtSem = false;
@@ -192,5 +222,7 @@ namespace omwhdr
         GLuint mUiPbo[2] = { 0, 0 };
         int mPboIdx = 0;
         bool mPboPrimed = false;
+        bool mPboPrevSceneIsLinearHdr = false;
+        bool mPboPrevHasUiOverlay = false;
     };
 }

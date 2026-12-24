@@ -65,19 +65,35 @@ jobs:
           }
 
   build-linux:
-    runs-on: ubuntu-22.04
+    needs: build
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Linux build dependencies
+      - name: Install Linux build & smoke-test dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq g++ glslang-tools libvulkan-dev libx11-dev libwayland-dev libgl-dev libegl-dev
+          sudo apt-get install -y -qq g++ glslang-tools libvulkan-dev libgl-dev libsdl2-dev xvfb mesa-vulkan-drivers
 
       - name: Build experimental Linux LD_PRELOAD library
         run: bash linux/build.sh
+
+      - name: Run SDL2 + Xvfb + lavapipe smoke test
+        run: |
+          g++ -std=c++20 -O2 linux/src/test_linux_hdr.cpp -o /tmp/test_linux_hdr $(sdl2-config --cflags --libs) -lGL
+          timeout 60 xvfb-run -a -s "-screen 0 1280x720x24" \
+            env OPENMW_HDR_ALLOW_SOFTWARE=1 OPENMW_HDR_EXPECT_ACTIVE=1 OPENMW_HDR_LOG=/tmp/hdr_ci.log \
+            LD_PRELOAD="$PWD/dist/linux/libopenmw_true_hdr.so" /tmp/test_linux_hdr
+          cat /tmp/hdr_ci.log
+          grep -q "Created Vulkan swapchain" /tmp/hdr_ci.log
+          # Verify clean fallback when no Vulkan ICD is available
+          timeout 60 xvfb-run -a -s "-screen 0 1280x720x24" \
+            env VK_ICD_FILENAMES=/nonexistent.json OPENMW_HDR_LOG=/tmp/hdr_novk.log \
+            LD_PRELOAD="$PWD/dist/linux/libopenmw_true_hdr.so" /tmp/test_linux_hdr
+          cat /tmp/hdr_novk.log
+          grep -q "falling back to native OpenGL SDR" /tmp/hdr_novk.log
 
       - name: Package Linux release archive
         run: |
@@ -101,11 +117,4 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          for i in 1 2 3 4 5 6; do
-            if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-              gh release upload "$GITHUB_REF_NAME" "$TAR_NAME" --clobber
-              exit 0
-            fi
-            sleep 10
-          done
-          gh release create "$GITHUB_REF_NAME" "$TAR_NAME" --title "OpenMW True HDR $GITHUB_REF_NAME" --generate-notes
+          gh release upload "$GITHUB_REF_NAME" "$TAR_NAME" --clobber

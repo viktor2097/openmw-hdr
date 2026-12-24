@@ -18,12 +18,14 @@ g++ -std=c++20 -O2 -fPIC -shared -Wall -Wextra -Werror \
     "$LINUX_DIR/src/vk_presenter.cpp" \
     "$LINUX_DIR/src/gl_preload.cpp" \
     -o "$DIST_DIR/libopenmw_true_hdr.so" \
-    -ldl -lX11 -Wl,--exclude-libs,ALL -Wl,--version-script="$LINUX_DIR/exports.map"
+    -ldl -Wl,--no-undefined -Wl,--exclude-libs,ALL -Wl,--version-script="$LINUX_DIR/exports.map"
 strip --strip-unneeded "$DIST_DIR/libopenmw_true_hdr.so"
 
-cp -f "$ROOT/config/openmw_hdr.ini" "$DIST_DIR/openmw_hdr.ini"
+cp -f "$LINUX_DIR/openmw_hdr.ini" "$DIST_DIR/openmw_hdr.ini"
 cp -f "$ROOT/shaders/true_hdr.omwfx" "$DIST_DIR/shaders/true_hdr.omwfx"
 cp -f "$LINUX_DIR/LINUX_README.txt" "$DIST_DIR/LINUX_README.txt"
+cp -f "$LINUX_DIR/install.sh" "$DIST_DIR/install.sh"
+chmod 755 "$DIST_DIR/install.sh"
 cp -f "$ROOT/LICENSE" "$DIST_DIR/LICENSE"
 
 echo "Build succeeded: $DIST_DIR/libopenmw_true_hdr.so"

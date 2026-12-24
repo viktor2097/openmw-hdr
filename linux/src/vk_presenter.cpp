@@ -4,8 +4,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <string>
 #include <unistd.h>
 
 #ifndef GL_READ_FRAMEBUFFER
@@ -14,6 +16,7 @@
 #define GL_READ_FRAMEBUFFER_BINDING        0x8CAA
 #define GL_DRAW_FRAMEBUFFER_BINDING        0x8CA6
 #define GL_COLOR_ATTACHMENT0               0x8CE0
+#define GL_FRAMEBUFFER_COMPLETE            0x8CD5
 #define GL_RGBA16F                         0x881A
 #define GL_RGBA8                           0x8058
 #define GL_HALF_FLOAT                      0x140B
@@ -23,9 +26,22 @@
 #define GL_READ_ONLY                       0x88B8
 #endif
 
+#ifndef GL_NUM_EXTENSIONS
+#define GL_NUM_EXTENSIONS                  0x821D
+#endif
+#ifndef GL_NUM_DEVICE_UUIDS_EXT
+#define GL_NUM_DEVICE_UUIDS_EXT            0x9596
+#endif
 #ifndef GL_DEVICE_UUID_EXT
 #define GL_DEVICE_UUID_EXT                 0x9597
+#endif
+#ifndef GL_DRIVER_UUID_EXT
+#define GL_DRIVER_UUID_EXT                 0x9598
+#endif
+#ifndef GL_UUID_SIZE_EXT
 #define GL_UUID_SIZE_EXT                   16
+#endif
+#ifndef GL_HANDLE_TYPE_OPAQUE_FD_EXT
 #define GL_HANDLE_TYPE_OPAQUE_FD_EXT       0x9586
 #define GL_DEDICATED_MEMORY_OBJECT_EXT     0x9581
 #define GL_TEXTURE_TILING_EXT              0x9580
@@ -44,6 +60,7 @@ namespace omwhdr
         PFN_vkEnumeratePhysicalDevices vkEnumeratePhysicalDevices = nullptr;
         PFN_vkGetPhysicalDeviceProperties vkGetPhysicalDeviceProperties = nullptr;
         PFN_vkGetPhysicalDeviceProperties2 vkGetPhysicalDeviceProperties2 = nullptr;
+        PFN_vkGetPhysicalDeviceImageFormatProperties2 vkGetPhysicalDeviceImageFormatProperties2 = nullptr;
         PFN_vkGetPhysicalDeviceMemoryProperties vkGetPhysicalDeviceMemoryProperties = nullptr;
         PFN_vkGetPhysicalDeviceQueueFamilyProperties vkGetPhysicalDeviceQueueFamilyProperties = nullptr;
         PFN_vkEnumerateDeviceExtensionProperties vkEnumerateDeviceExtensionProperties = nullptr;
@@ -52,9 +69,8 @@ namespace omwhdr
         PFN_vkGetDeviceProcAddr vkGetDeviceProcAddr = nullptr;
         PFN_vkGetDeviceQueue vkGetDeviceQueue = nullptr;
         PFN_vkDeviceWaitIdle vkDeviceWaitIdle = nullptr;
+        PFN_vkQueueWaitIdle vkQueueWaitIdle = nullptr;
 
-        PFN_vkCreateXlibSurfaceKHR vkCreateXlibSurfaceKHR = nullptr;
-        PFN_vkCreateWaylandSurfaceKHR vkCreateWaylandSurfaceKHR = nullptr;
         PFN_vkDestroySurfaceKHR vkDestroySurfaceKHR = nullptr;
         PFN_vkGetPhysicalDeviceSurfaceSupportKHR vkGetPhysicalDeviceSurfaceSupportKHR = nullptr;
         PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR vkGetPhysicalDeviceSurfaceCapabilitiesKHR = nullptr;
@@ -132,6 +148,8 @@ namespace omwhdr
 
     namespace
     {
+        constexpr uint64_t kWaitTimeoutNs = 1000000000ULL; // 1 second finite timeout
+
         struct PushConstants
         {
             float fallbackUiNits;
@@ -151,11 +169,164 @@ namespace omwhdr
             default:                                      return "OTHER";
             }
         }
+
+        const char* PresentModeName(VkPresentModeKHR pm)
+        {
+            switch (pm)
+            {
+            case VK_PRESENT_MODE_IMMEDIATE_KHR: return "IMMEDIATE";
+            case VK_PRESENT_MODE_MAILBOX_KHR:   return "MAILBOX";
+            case VK_PRESENT_MODE_FIFO_KHR:      return "FIFO";
+            default:                            return "OTHER";
+            }
+        }
+
+        bool HasGlExtension(const GlInteropProcs& gl, const char* target)
+        {
+            if (gl.glGetIntegerv && gl.glGetStringi)
+            {
+                GLint count = 0;
+                gl.glGetError();
+                gl.glGetIntegerv(GL_NUM_EXTENSIONS, &count);
+                if (gl.glGetError() == GL_NO_ERROR && count > 0)
+                {
+                    for (GLint i = 0; i < count; ++i)
+                    {
+                        const char* ext = reinterpret_cast<const char*>(gl.glGetStringi(GL_EXTENSIONS, static_cast<GLuint>(i)));
+                        if (ext && std::strcmp(ext, target) == 0)
+                            return true;
+                    }
+                    return false;
+                }
+            }
+            if (gl.glGetString)
+            {
+                const char* all = reinterpret_cast<const char*>(gl.glGetString(GL_EXTENSIONS));
+                if (!all)
+                    return false;
+                const size_t tlen = std::strlen(target);
+                const char* p = all;
+                while ((p = std::strstr(p, target)) != nullptr)
+                {
+                    const bool startOk = (p == all || p[-1] == ' ');
+                    const bool endOk = (p[tlen] == '\0' || p[tlen] == ' ');
+                    if (startOk && endOk)
+                        return true;
+                    p += tlen;
+                }
+            }
+            return false;
+        }
     }
 
     VkHdrPresenter::~VkHdrPresenter()
     {
         Shutdown(nullptr);
+    }
+
+    bool VkHdrPresenter::ProbeVulkanSurfaceSupport(const SdlVulkanTarget& target, bool allowSoftwareVulkan)
+    {
+        if (!target.window || !target.getInstanceExtensions || !target.createSurface)
+            return false;
+
+        const bool allowCpu = allowSoftwareVulkan ||
+            (std::getenv("OPENMW_HDR_ALLOW_SOFTWARE") != nullptr && std::getenv("OPENMW_HDR_ALLOW_SOFTWARE")[0] == '1');
+
+        unsigned int extCount = 0;
+        if (!target.getInstanceExtensions(target.window, &extCount, nullptr) || extCount == 0)
+            return false;
+        std::vector<const char*> exts(extCount);
+        if (!target.getInstanceExtensions(target.window, &extCount, exts.data()))
+            return false;
+
+        void* lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+        if (!lib)
+            return false;
+
+        auto getProc = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(lib, "vkGetInstanceProcAddr"));
+        auto createInst = getProc ? reinterpret_cast<PFN_vkCreateInstance>(getProc(VK_NULL_HANDLE, "vkCreateInstance")) : nullptr;
+        if (!createInst)
+        {
+            dlclose(lib);
+            return false;
+        }
+
+        VkApplicationInfo appInfo{};
+        appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+        appInfo.pApplicationName = "OpenMW True HDR Probe";
+        appInfo.apiVersion = VK_API_VERSION_1_1;
+
+        VkInstanceCreateInfo ci{};
+        ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        ci.pApplicationInfo = &appInfo;
+        ci.enabledExtensionCount = static_cast<uint32_t>(exts.size());
+        ci.ppEnabledExtensionNames = exts.data();
+
+        VkInstance inst = VK_NULL_HANDLE;
+        bool ok = false;
+        if (createInst(&ci, nullptr, &inst) == VK_SUCCESS && inst != VK_NULL_HANDLE)
+        {
+            auto destroyInst = reinterpret_cast<PFN_vkDestroyInstance>(getProc(inst, "vkDestroyInstance"));
+            auto destroySurf = reinterpret_cast<PFN_vkDestroySurfaceKHR>(getProc(inst, "vkDestroySurfaceKHR"));
+            auto enumDevs = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(getProc(inst, "vkEnumeratePhysicalDevices"));
+            auto getProps = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(getProc(inst, "vkGetPhysicalDeviceProperties"));
+            auto getQProps = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(getProc(inst, "vkGetPhysicalDeviceQueueFamilyProperties"));
+            auto getSurfSupp = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceSupportKHR>(getProc(inst, "vkGetPhysicalDeviceSurfaceSupportKHR"));
+            auto getSurfFmts = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceFormatsKHR>(getProc(inst, "vkGetPhysicalDeviceSurfaceFormatsKHR"));
+
+            VkSurfaceKHR surf = VK_NULL_HANDLE;
+            if (target.createSurface(target.window, inst, &surf) && surf != VK_NULL_HANDLE &&
+                enumDevs && getProps && getQProps && getSurfSupp && getSurfFmts)
+            {
+                uint32_t devCount = 0;
+                if (enumDevs(inst, &devCount, nullptr) == VK_SUCCESS && devCount > 0)
+                {
+                    std::vector<VkPhysicalDevice> devs(devCount);
+                    if (enumDevs(inst, &devCount, devs.data()) == VK_SUCCESS)
+                    {
+                        for (VkPhysicalDevice pd : devs)
+                        {
+                            VkPhysicalDeviceProperties props{};
+                            getProps(pd, &props);
+                            if (!allowCpu && props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU)
+                                continue;
+
+                            uint32_t qCount = 0;
+                            getQProps(pd, &qCount, nullptr);
+                            std::vector<VkQueueFamilyProperties> qProps(qCount);
+                            getQProps(pd, &qCount, qProps.data());
+                            bool hasPresentGraphics = false;
+                            for (uint32_t q = 0; q < qCount; ++q)
+                            {
+                                VkBool32 present = VK_FALSE;
+                                if ((qProps[q].queueFlags & VK_QUEUE_GRAPHICS_BIT) &&
+                                    getSurfSupp(pd, q, surf, &present) == VK_SUCCESS && present)
+                                {
+                                    hasPresentGraphics = true;
+                                    break;
+                                }
+                            }
+                            if (!hasPresentGraphics)
+                                continue;
+
+                            uint32_t fmtCount = 0;
+                            if (getSurfFmts(pd, surf, &fmtCount, nullptr) == VK_SUCCESS && fmtCount > 0)
+                            {
+                                ok = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (destroySurf)
+                    destroySurf(inst, surf, nullptr);
+            }
+            if (destroyInst)
+                destroyInst(inst, nullptr);
+        }
+
+        dlclose(lib);
+        return ok;
     }
 
     const char* VkHdrPresenter::BackendName() const
@@ -190,35 +361,52 @@ namespace omwhdr
         return mVk->vkCreateInstance != nullptr;
     }
 
-    bool VkHdrPresenter::CreateInstanceAndSurface(const LinuxWindowTarget& target)
+    bool VkHdrPresenter::CreateInstanceAndSurface(const SdlVulkanTarget& target)
     {
-        uint32_t extCount = 0;
-        mVk->vkEnumerateInstanceExtensionProperties(nullptr, &extCount, nullptr);
-        std::vector<VkExtensionProperties> avail(extCount);
-        mVk->vkEnumerateInstanceExtensionProperties(nullptr, &extCount, avail.data());
+        if (!target.window || !target.getInstanceExtensions || !target.createSurface)
+        {
+            LogError("[Linux] Missing SDL2 Vulkan surface functions.");
+            return false;
+        }
 
-        auto hasExt = [&](const char* name) {
+        unsigned int sdlExtCount = 0;
+        if (!target.getInstanceExtensions(target.window, &sdlExtCount, nullptr) || sdlExtCount == 0)
+        {
+            LogError("[Linux] SDL_Vulkan_GetInstanceExtensions count query failed.");
+            return false;
+        }
+        std::vector<const char*> exts(sdlExtCount);
+        if (!target.getInstanceExtensions(target.window, &sdlExtCount, exts.data()))
+        {
+            LogError("[Linux] SDL_Vulkan_GetInstanceExtensions list query failed.");
+            return false;
+        }
+
+        uint32_t availCount = 0;
+        mVk->vkEnumerateInstanceExtensionProperties(nullptr, &availCount, nullptr);
+        std::vector<VkExtensionProperties> avail(availCount);
+        mVk->vkEnumerateInstanceExtensionProperties(nullptr, &availCount, avail.data());
+
+        auto hasAvail = [&](const char* name) {
             for (const auto& e : avail)
                 if (std::strcmp(e.extensionName, name) == 0)
                     return true;
             return false;
         };
+        auto addIfMissing = [&](const char* name) {
+            for (const char* e : exts)
+                if (std::strcmp(e, name) == 0)
+                    return;
+            exts.push_back(name);
+        };
 
-        std::vector<const char*> exts = { VK_KHR_SURFACE_EXTENSION_NAME };
-        if (target.type == LinuxWindowType::Xlib)
-            exts.push_back(VK_KHR_XLIB_SURFACE_EXTENSION_NAME);
-        else if (target.type == LinuxWindowType::Wayland)
-            exts.push_back(VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME);
-        else
-            return false;
-
-        if (hasExt(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME))
-            exts.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
+        if (hasAvail(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME))
+            addIfMissing(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
         else
             LogWarn("[Linux] Vulkan instance lacks %s; HDR swapchain may be unavailable.", VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
 
-        if (hasExt(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME))
-            exts.push_back(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
+        if (hasAvail(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME))
+            addIfMissing(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
 
         VkApplicationInfo appInfo{};
         appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
@@ -246,39 +434,21 @@ namespace omwhdr
         loadInst(mVk->vkEnumeratePhysicalDevices, "vkEnumeratePhysicalDevices");
         loadInst(mVk->vkGetPhysicalDeviceProperties, "vkGetPhysicalDeviceProperties");
         loadInst(mVk->vkGetPhysicalDeviceProperties2, "vkGetPhysicalDeviceProperties2");
+        loadInst(mVk->vkGetPhysicalDeviceImageFormatProperties2, "vkGetPhysicalDeviceImageFormatProperties2");
         loadInst(mVk->vkGetPhysicalDeviceMemoryProperties, "vkGetPhysicalDeviceMemoryProperties");
         loadInst(mVk->vkGetPhysicalDeviceQueueFamilyProperties, "vkGetPhysicalDeviceQueueFamilyProperties");
         loadInst(mVk->vkEnumerateDeviceExtensionProperties, "vkEnumerateDeviceExtensionProperties");
         loadInst(mVk->vkCreateDevice, "vkCreateDevice");
         loadInst(mVk->vkGetDeviceProcAddr, "vkGetDeviceProcAddr");
-        loadInst(mVk->vkCreateXlibSurfaceKHR, "vkCreateXlibSurfaceKHR");
-        loadInst(mVk->vkCreateWaylandSurfaceKHR, "vkCreateWaylandSurfaceKHR");
         loadInst(mVk->vkDestroySurfaceKHR, "vkDestroySurfaceKHR");
         loadInst(mVk->vkGetPhysicalDeviceSurfaceSupportKHR, "vkGetPhysicalDeviceSurfaceSupportKHR");
         loadInst(mVk->vkGetPhysicalDeviceSurfaceCapabilitiesKHR, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
         loadInst(mVk->vkGetPhysicalDeviceSurfaceFormatsKHR, "vkGetPhysicalDeviceSurfaceFormatsKHR");
         loadInst(mVk->vkGetPhysicalDeviceSurfacePresentModesKHR, "vkGetPhysicalDeviceSurfacePresentModesKHR");
 
-        if (target.type == LinuxWindowType::Xlib)
+        if (!target.createSurface(target.window, mInstance, &mSurface) || mSurface == VK_NULL_HANDLE)
         {
-            VkXlibSurfaceCreateInfoKHR sci{};
-            sci.sType = VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR;
-            sci.dpy = target.xDisplay;
-            sci.window = target.xWindow;
-            r = mVk->vkCreateXlibSurfaceKHR(mInstance, &sci, nullptr, &mSurface);
-        }
-        else
-        {
-            VkWaylandSurfaceCreateInfoKHR sci{};
-            sci.sType = VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR;
-            sci.display = target.wlDisplay;
-            sci.surface = target.wlSurface;
-            r = mVk->vkCreateWaylandSurfaceKHR(mInstance, &sci, nullptr, &mSurface);
-        }
-
-        if (r != VK_SUCCESS)
-        {
-            LogError("[Linux] Failed to create Vulkan surface (%d)", static_cast<int>(r));
+            LogError("[Linux] SDL_Vulkan_CreateSurface failed.");
             return false;
         }
         return true;
@@ -296,22 +466,46 @@ namespace omwhdr
         std::vector<VkPhysicalDevice> devs(devCount);
         mVk->vkEnumeratePhysicalDevices(mInstance, &devCount, devs.data());
 
-        // Try exact GPU UUID match against the active OpenGL context.
-        uint8_t glUuid[GL_UUID_SIZE_EXT]{};
-        bool hasGlUuid = false;
-        if (gl.glGetUnsignedBytei_vEXT)
+        // Collect all GL device UUIDs + driver UUID (spec requires both to match for FD interop).
+        std::vector<std::array<uint8_t, GL_UUID_SIZE_EXT>> glDeviceUuids;
+        std::array<uint8_t, GL_UUID_SIZE_EXT> glDriverUuid{};
+        bool hasGlUuids = false;
+
+        if (HasGlExtension(gl, "GL_EXT_memory_object") && gl.glGetUnsignedBytei_vEXT && gl.glGetUnsignedBytevEXT && gl.glGetIntegerv)
         {
+            GLint numUuids = 0;
             gl.glGetError();
-            gl.glGetUnsignedBytei_vEXT(GL_DEVICE_UUID_EXT, 0, glUuid);
-            if (gl.glGetError() == GL_NO_ERROR)
+            gl.glGetIntegerv(GL_NUM_DEVICE_UUIDS_EXT, &numUuids);
+            if (gl.glGetError() == GL_NO_ERROR && numUuids > 0 && numUuids <= 16)
             {
-                for (uint8_t b : glUuid)
-                    if (b != 0) { hasGlUuid = true; break; }
+                gl.glGetUnsignedBytevEXT(GL_DRIVER_UUID_EXT, glDriverUuid.data());
+                if (gl.glGetError() == GL_NO_ERROR)
+                {
+                    bool driverNonZero = false;
+                    for (uint8_t b : glDriverUuid) if (b != 0) { driverNonZero = true; break; }
+                    if (driverNonZero)
+                    {
+                        for (GLint i = 0; i < numUuids; ++i)
+                        {
+                            std::array<uint8_t, GL_UUID_SIZE_EXT> u{};
+                            gl.glGetUnsignedBytei_vEXT(GL_DEVICE_UUID_EXT, static_cast<GLuint>(i), u.data());
+                            if (gl.glGetError() == GL_NO_ERROR)
+                            {
+                                bool nonZero = false;
+                                for (uint8_t b : u) if (b != 0) { nonZero = true; break; }
+                                if (nonZero) glDeviceUuids.push_back(u);
+                            }
+                        }
+                        hasGlUuids = !glDeviceUuids.empty();
+                    }
+                }
             }
         }
 
+        mGlUuidMatched = false;
         VkPhysicalDevice chosen = VK_NULL_HANDLE;
         uint32_t chosenQueue = 0;
+
         for (VkPhysicalDevice pd : devs)
         {
             uint32_t qCount = 0;
@@ -339,7 +533,7 @@ namespace omwhdr
                 chosenQueue = qIdx;
             }
 
-            if (hasGlUuid && mVk->vkGetPhysicalDeviceProperties2)
+            if (hasGlUuids && mVk->vkGetPhysicalDeviceProperties2)
             {
                 VkPhysicalDeviceIDProperties idProps{};
                 idProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
@@ -347,11 +541,23 @@ namespace omwhdr
                 props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
                 props2.pNext = &idProps;
                 mVk->vkGetPhysicalDeviceProperties2(pd, &props2);
-                if (std::memcmp(idProps.deviceUUID, glUuid, GL_UUID_SIZE_EXT) == 0)
+
+                const bool driverMatches = (std::memcmp(idProps.driverUUID, glDriverUuid.data(), GL_UUID_SIZE_EXT) == 0);
+                bool deviceMatches = false;
+                for (const auto& u : glDeviceUuids)
+                {
+                    if (std::memcmp(idProps.deviceUUID, u.data(), GL_UUID_SIZE_EXT) == 0)
+                    {
+                        deviceMatches = true;
+                        break;
+                    }
+                }
+                if (driverMatches && deviceMatches)
                 {
                     chosen = pd;
                     chosenQueue = qIdx;
-                    LogInfo("[Linux] Matched Vulkan GPU to OpenGL context by exact UUID: '%s'", props2.properties.deviceName);
+                    mGlUuidMatched = true;
+                    LogInfo("[Linux] Matched Vulkan GPU + driver UUID to OpenGL context: '%s'", props2.properties.deviceName);
                     break;
                 }
             }
@@ -369,8 +575,8 @@ namespace omwhdr
 
         VkPhysicalDeviceProperties props{};
         mVk->vkGetPhysicalDeviceProperties(mPhysDev, &props);
-        LogInfo("[Linux] Selected Vulkan GPU: '%s' (vendor=0x%04X, device=0x%04X)",
-            props.deviceName, props.vendorID, props.deviceID);
+        LogInfo("[Linux] Selected Vulkan GPU: '%s' (vendor=0x%04X, device=0x%04X, uuidMatch=%d)",
+            props.deviceName, props.vendorID, props.deviceID, mGlUuidMatched ? 1 : 0);
 
         uint32_t extCount = 0;
         mVk->vkEnumerateDeviceExtensionProperties(mPhysDev, nullptr, &extCount, nullptr);
@@ -418,6 +624,7 @@ namespace omwhdr
         loadDev(mVk->vkDestroyDevice, "vkDestroyDevice");
         loadDev(mVk->vkGetDeviceQueue, "vkGetDeviceQueue");
         loadDev(mVk->vkDeviceWaitIdle, "vkDeviceWaitIdle");
+        loadDev(mVk->vkQueueWaitIdle, "vkQueueWaitIdle");
         loadDev(mVk->vkCreateSwapchainKHR, "vkCreateSwapchainKHR");
         loadDev(mVk->vkDestroySwapchainKHR, "vkDestroySwapchainKHR");
         loadDev(mVk->vkGetSwapchainImagesKHR, "vkGetSwapchainImagesKHR");
@@ -505,15 +712,25 @@ namespace omwhdr
 
         VkSemaphoreCreateInfo semCi{};
         semCi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+        if (mVk->vkCreateSemaphore(mDevice, &semCi, nullptr, &mImageAvailSem) != VK_SUCCESS)
+            return false;
+
+        return RecreateInFlightFenceSignaled();
+    }
+
+    bool VkHdrPresenter::RecreateInFlightFenceSignaled()
+    {
+        if (!mDevice || !mVk)
+            return false;
+        if (mInFlightFence != VK_NULL_HANDLE)
+        {
+            mVk->vkDestroyFence(mDevice, mInFlightFence, nullptr);
+            mInFlightFence = VK_NULL_HANDLE;
+        }
         VkFenceCreateInfo fenceCi{};
         fenceCi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
         fenceCi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
-        if (mVk->vkCreateSemaphore(mDevice, &semCi, nullptr, &mImageAvailSem) != VK_SUCCESS ||
-            mVk->vkCreateSemaphore(mDevice, &semCi, nullptr, &mRenderDoneSem) != VK_SUCCESS ||
-            mVk->vkCreateFence(mDevice, &fenceCi, nullptr, &mInFlightFence) != VK_SUCCESS)
-            return false;
-
-        return true;
+        return mVk->vkCreateFence(mDevice, &fenceCi, nullptr, &mInFlightFence) == VK_SUCCESS;
     }
 
     uint32_t VkHdrPresenter::FindMemoryType(uint32_t typeBits, VkMemoryPropertyFlags props) const
@@ -526,9 +743,13 @@ namespace omwhdr
 
     void VkHdrPresenter::DestroySwapchain()
     {
+        mSwapchainValid = false;
         if (!mDevice || !mVk)
             return;
         mVk->vkDeviceWaitIdle(mDevice);
+        for (auto sem : mRenderDoneSems)
+            mVk->vkDestroySemaphore(mDevice, sem, nullptr);
+        mRenderDoneSems.clear();
         for (auto fb : mSwapFramebuffers)
             mVk->vkDestroyFramebuffer(mDevice, fb, nullptr);
         mSwapFramebuffers.clear();
@@ -541,12 +762,22 @@ namespace omwhdr
         if (mSwapchain) { mVk->vkDestroySwapchainKHR(mDevice, mSwapchain, nullptr); mSwapchain = VK_NULL_HANDLE; }
     }
 
-    bool VkHdrPresenter::CreateSwapchainAndRenderPass(int width, int height, const Config& cfg)
+    bool VkHdrPresenter::CreateSwapchainAndRenderPass(int width, int height, int swapInterval, const Config& cfg)
     {
         DestroySwapchain();
 
         VkSurfaceCapabilitiesKHR caps{};
         if (mVk->vkGetPhysicalDeviceSurfaceCapabilitiesKHR(mPhysDev, mSurface, &caps) != VK_SUCCESS)
+            return false;
+
+        mSwapExtent.width = (caps.currentExtent.width != UINT32_MAX)
+            ? caps.currentExtent.width
+            : std::clamp(static_cast<uint32_t>(std::max(width, 0)), caps.minImageExtent.width, caps.maxImageExtent.width);
+        mSwapExtent.height = (caps.currentExtent.height != UINT32_MAX)
+            ? caps.currentExtent.height
+            : std::clamp(static_cast<uint32_t>(std::max(height, 0)), caps.minImageExtent.height, caps.maxImageExtent.height);
+
+        if (mSwapExtent.width == 0 || mSwapExtent.height == 0)
             return false;
 
         uint32_t fmtCount = 0;
@@ -577,6 +808,11 @@ namespace omwhdr
             chosen = { VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT };
             mOutMode = 1;
         }
+        else if (findFmt(VK_FORMAT_A2R10G10B10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT))
+        {
+            chosen = { VK_FORMAT_A2R10G10B10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT };
+            mOutMode = 1;
+        }
         else if (findFmt(VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_HDR10_ST2084_EXT))
         {
             chosen = { VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_HDR10_ST2084_EXT };
@@ -599,18 +835,11 @@ namespace omwhdr
                 }
             }
             LogWarn("[Linux] Compositor did not advertise an HDR surface format (found %u formats). Falling back to SDR. "
-                    "Make sure you launched with Gamescope --hdr-enabled or Wayland HDR + ENABLE_HDR_WSI=1.", fmtCount);
+                    "Make sure you launched with Gamescope --hdr-enabled or Wayland HDR.", fmtCount);
         }
 
         mSwapFormat = chosen.format;
         mSwapColorSpace = chosen.colorSpace;
-
-        mSwapExtent.width = (caps.currentExtent.width != UINT32_MAX)
-            ? caps.currentExtent.width
-            : std::clamp(static_cast<uint32_t>(width), caps.minImageExtent.width, caps.maxImageExtent.width);
-        mSwapExtent.height = (caps.currentExtent.height != UINT32_MAX)
-            ? caps.currentExtent.height
-            : std::clamp(static_cast<uint32_t>(height), caps.minImageExtent.height, caps.maxImageExtent.height);
 
         uint32_t imgCount = std::max(caps.minImageCount + 1, 3u);
         if (caps.maxImageCount > 0 && imgCount > caps.maxImageCount)
@@ -620,11 +849,18 @@ namespace omwhdr
         mVk->vkGetPhysicalDeviceSurfacePresentModesKHR(mPhysDev, mSurface, &pmCount, nullptr);
         std::vector<VkPresentModeKHR> pms(pmCount);
         mVk->vkGetPhysicalDeviceSurfacePresentModesKHR(mPhysDev, mSurface, &pmCount, pms.data());
+        auto hasPm = [&](VkPresentModeKHR targetPm) {
+            for (auto pm : pms) if (pm == targetPm) return true;
+            return false;
+        };
+
         VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;
-        if (cfg.allowTearing)
+        if (swapInterval == 0)
         {
-            for (auto pm : pms)
-                if (pm == VK_PRESENT_MODE_MAILBOX_KHR) { presentMode = pm; break; }
+            if (cfg.allowTearing && hasPm(VK_PRESENT_MODE_IMMEDIATE_KHR))
+                presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+            else if (hasPm(VK_PRESENT_MODE_MAILBOX_KHR))
+                presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
         }
 
         VkSwapchainCreateInfoKHR sci{};
@@ -653,15 +889,14 @@ namespace omwhdr
         {
             VkHdrMetadataEXT md{};
             md.sType = VK_STRUCTURE_TYPE_HDR_METADATA_EXT;
-            // BT.2020 primaries + D65 white point
             md.displayPrimaryRed   = { 0.708f, 0.292f };
             md.displayPrimaryGreen = { 0.170f, 0.797f };
             md.displayPrimaryBlue  = { 0.131f, 0.046f };
             md.whitePoint          = { 0.3127f, 0.3290f };
-            md.maxLuminance = 1000.0f;
+            md.maxLuminance = cfg.hdrMaxLuminanceNits;
             md.minLuminance = 0.0001f;
-            md.maxContentLightLevel = 1000.0f;
-            md.maxFrameAverageLightLevel = 400.0f;
+            md.maxContentLightLevel = cfg.hdrMaxLuminanceNits;
+            md.maxFrameAverageLightLevel = std::min(400.0f, cfg.hdrMaxLuminanceNits * 0.4f);
             mVk->vkSetHdrMetadataEXT(mDevice, 1, &mSwapchain, &md);
         }
 
@@ -686,17 +921,31 @@ namespace omwhdr
         sub.colorAttachmentCount = 1;
         sub.pColorAttachments = &colorRef;
 
+        VkSubpassDependency dep{};
+        dep.srcSubpass = VK_SUBPASS_EXTERNAL;
+        dep.dstSubpass = 0;
+        dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dep.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dep.srcAccessMask = 0;
+        dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
         VkRenderPassCreateInfo rpci{};
         rpci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
         rpci.attachmentCount = 1;
         rpci.pAttachments = &att;
         rpci.subpassCount = 1;
         rpci.pSubpasses = &sub;
+        rpci.dependencyCount = 1;
+        rpci.pDependencies = &dep;
         if (mVk->vkCreateRenderPass(mDevice, &rpci, nullptr, &mRenderPass) != VK_SUCCESS)
             return false;
 
         mSwapViews.resize(scImgCount);
         mSwapFramebuffers.resize(scImgCount);
+        mRenderDoneSems.resize(scImgCount, VK_NULL_HANDLE);
+        VkSemaphoreCreateInfo semCi{};
+        semCi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+
         for (uint32_t i = 0; i < scImgCount; ++i)
         {
             VkImageViewCreateInfo ivci{};
@@ -718,10 +967,15 @@ namespace omwhdr
             fbci.layers = 1;
             if (mVk->vkCreateFramebuffer(mDevice, &fbci, nullptr, &mSwapFramebuffers[i]) != VK_SUCCESS)
                 return false;
+
+            if (mVk->vkCreateSemaphore(mDevice, &semCi, nullptr, &mRenderDoneSems[i]) != VK_SUCCESS)
+                return false;
         }
 
-        LogInfo("[Linux] Created Vulkan swapchain (%ux%u, fmt=%d, colorSpace=%s)",
-            mSwapExtent.width, mSwapExtent.height, static_cast<int>(mSwapFormat), ColorSpaceName(mSwapColorSpace));
+        mSwapInterval = swapInterval;
+        LogInfo("[Linux] Created Vulkan swapchain (%ux%u, fmt=%d, colorSpace=%s, present=%s)",
+            mSwapExtent.width, mSwapExtent.height, static_cast<int>(mSwapFormat),
+            ColorSpaceName(mSwapColorSpace), PresentModeName(presentMode));
         return CreatePipeline();
     }
 
@@ -865,6 +1119,38 @@ namespace omwhdr
     bool VkHdrPresenter::CreateSharedImage(
         int w, int h, VkFormat vkFmt, GLenum glInternalFmt, bool externalFd, SharedImage& out, const GlInteropProcs& gl)
     {
+        const VkImageUsageFlags usage = externalFd
+            ? (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+               VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
+            : (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+
+        if (externalFd && mVk->vkGetPhysicalDeviceImageFormatProperties2)
+        {
+            VkPhysicalDeviceExternalImageFormatInfo extFmtInfo{};
+            extFmtInfo.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO;
+            extFmtInfo.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+
+            VkPhysicalDeviceImageFormatInfo2 fmtInfo{};
+            fmtInfo.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
+            fmtInfo.pNext = &extFmtInfo;
+            fmtInfo.format = vkFmt;
+            fmtInfo.type = VK_IMAGE_TYPE_2D;
+            fmtInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+            fmtInfo.usage = usage;
+
+            VkExternalImageFormatProperties extProps{};
+            extProps.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES;
+            VkImageFormatProperties2 props2{};
+            props2.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
+            props2.pNext = &extProps;
+
+            if (mVk->vkGetPhysicalDeviceImageFormatProperties2(mPhysDev, &fmtInfo, &props2) != VK_SUCCESS ||
+                !(extProps.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT))
+            {
+                return false;
+            }
+        }
+
         VkExternalMemoryImageCreateInfo extInfo{};
         extInfo.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
         extInfo.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
@@ -879,7 +1165,7 @@ namespace omwhdr
         ici.arrayLayers = 1;
         ici.samples = VK_SAMPLE_COUNT_1_BIT;
         ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-        ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        ici.usage = usage;
         ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         if (mVk->vkCreateImage(mDevice, &ici, nullptr, &out.image) != VK_SUCCESS)
@@ -931,8 +1217,17 @@ namespace omwhdr
         if (!mVk->vkGetMemoryFdKHR || mVk->vkGetMemoryFdKHR(mDevice, &fdInfo, &fd) != VK_SUCCESS || fd < 0)
             return false;
 
+        GLint prevTex = 0;
+        if (gl.glGetIntegerv)
+            gl.glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
+
         gl.glGetError();
         gl.glCreateMemoryObjectsEXT(1, &out.glMemObj);
+        if (out.glMemObj == 0 || gl.glGetError() != GL_NO_ERROR)
+        {
+            close(fd);
+            return false;
+        }
         const GLint dedicated = GL_TRUE;
         if (gl.glMemoryObjectParameterivEXT)
             gl.glMemoryObjectParameterivEXT(out.glMemObj, GL_DEDICATED_MEMORY_OBJECT_EXT, &dedicated);
@@ -950,13 +1245,119 @@ namespace omwhdr
         gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         gl.glTexStorageMem2DEXT(GL_TEXTURE_2D, 1, glInternalFmt, w, h, out.glMemObj, 0);
-        if (gl.glGetError() != GL_NO_ERROR)
+        const GLenum texErr = gl.glGetError();
+        gl.glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex));
+        if (texErr != GL_NO_ERROR || out.glTex == 0)
             return false;
 
         gl.glGenFramebuffers(1, &out.glFbo);
         gl.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, out.glFbo);
         gl.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, out.glTex, 0);
-        return gl.glGetError() == GL_NO_ERROR;
+        const bool fboComplete = (!gl.glCheckFramebufferStatus ||
+            gl.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+        return fboComplete && gl.glGetError() == GL_NO_ERROR;
+    }
+
+    bool VkHdrPresenter::TransitionExternalImagesInitialLayout()
+    {
+        if (!mCmdBuf || !mDevice || !mVk)
+            return false;
+
+        mVk->vkWaitForFences(mDevice, 1, &mInFlightFence, VK_TRUE, kWaitTimeoutNs);
+        mVk->vkResetCommandBuffer(mCmdBuf, 0);
+        VkCommandBufferBeginInfo bi{
+            VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr
+        };
+        if (mVk->vkBeginCommandBuffer(mCmdBuf, &bi) != VK_SUCCESS)
+            return false;
+
+        VkImageMemoryBarrier bs[2]{};
+        for (int i = 0; i < 2; ++i)
+        {
+            bs[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            bs[i].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            bs[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            bs[i].srcQueueFamilyIndex = mQueueFamily;
+            bs[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+            bs[i].image = (i == 0) ? mSceneImg.image : mUiImg.image;
+            bs[i].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+            bs[i].srcAccessMask = 0;
+            bs[i].dstAccessMask = 0;
+        }
+        mVk->vkCmdPipelineBarrier(
+            mCmdBuf,
+            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+            0, 0, nullptr, 0, nullptr, 2, bs);
+
+        if (mVk->vkEndCommandBuffer(mCmdBuf) != VK_SUCCESS)
+            return false;
+
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &mCmdBuf;
+        if (mVk->vkQueueSubmit(mQueue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS)
+            return false;
+        mVk->vkQueueWaitIdle(mQueue);
+        return true;
+    }
+
+    bool VkHdrPresenter::TransitionPboImagesInitialLayout()
+    {
+        if (!mCmdBuf || !mDevice || !mVk)
+            return false;
+
+        mVk->vkWaitForFences(mDevice, 1, &mInFlightFence, VK_TRUE, kWaitTimeoutNs);
+        mVk->vkResetCommandBuffer(mCmdBuf, 0);
+        VkCommandBufferBeginInfo bi{
+            VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr
+        };
+        if (mVk->vkBeginCommandBuffer(mCmdBuf, &bi) != VK_SUCCESS)
+            return false;
+
+        // Zero staging buffers and upload once so both scene and UI images start cleanly in SHADER_READ_ONLY_OPTIMAL.
+        std::memset(mSceneStageMapped, 0, static_cast<size_t>(mWidth) * mHeight * 8);
+        std::memset(mUiStageMapped, 0, static_cast<size_t>(mWidth) * mHeight * 4);
+
+        auto initCopy = [&](VkBuffer buf, VkImage img) {
+            VkImageMemoryBarrier b1{};
+            b1.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            b1.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            b1.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            b1.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b1.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b1.image = img;
+            b1.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+            b1.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            mVk->vkCmdPipelineBarrier(mCmdBuf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b1);
+
+            VkBufferImageCopy reg{};
+            reg.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+            reg.imageExtent = { static_cast<uint32_t>(mWidth), static_cast<uint32_t>(mHeight), 1 };
+            mVk->vkCmdCopyBufferToImage(mCmdBuf, buf, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+
+            VkImageMemoryBarrier b2 = b1;
+            b2.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            b2.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            b2.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            b2.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            mVk->vkCmdPipelineBarrier(mCmdBuf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b2);
+        };
+        initCopy(mSceneStageBuf, mSceneImg.image);
+        initCopy(mUiStageBuf, mUiImg.image);
+
+        if (mVk->vkEndCommandBuffer(mCmdBuf) != VK_SUCCESS)
+            return false;
+
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &mCmdBuf;
+        if (mVk->vkQueueSubmit(mQueue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS)
+            return false;
+        mVk->vkQueueWaitIdle(mQueue);
+        return true;
     }
 
     void VkHdrPresenter::DestroySharedImage(SharedImage& img, const GlInteropProcs* gl)
@@ -983,7 +1384,6 @@ namespace omwhdr
 
         DestroySharedImage(mSceneImg, gl);
         DestroySharedImage(mUiImg, gl);
-        mImagesInitializedLayout = false;
 
         if (gl)
         {
@@ -996,6 +1396,8 @@ namespace omwhdr
         mUiPbo[0] = mUiPbo[1] = 0;
         mPboIdx = 0;
         mPboPrimed = false;
+        mPboPrevSceneIsLinearHdr = false;
+        mPboPrevHasUiOverlay = false;
 
         if (mDevice && mVk)
         {
@@ -1022,8 +1424,17 @@ namespace omwhdr
         if (gl.glGetIntegerv)
             gl.glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevDraw);
 
+        const bool glHasMemExt =
+            HasGlExtension(gl, "GL_EXT_memory_object") &&
+            HasGlExtension(gl, "GL_EXT_memory_object_fd");
+        const bool glHasSemExt =
+            HasGlExtension(gl, "GL_EXT_semaphore") &&
+            HasGlExtension(gl, "GL_EXT_semaphore_fd");
+
         const bool canExtFd =
             cfg.transferMode != TransferMode::Pbo &&
+            mGlUuidMatched &&
+            glHasMemExt &&
             mVk->vkGetMemoryFdKHR != nullptr &&
             gl.glCreateMemoryObjectsEXT != nullptr &&
             gl.glImportMemoryFdEXT != nullptr &&
@@ -1032,12 +1443,13 @@ namespace omwhdr
         if (canExtFd)
         {
             if (CreateSharedImage(width, height, VK_FORMAT_R16G16B16A16_SFLOAT, GL_RGBA16F, true, mSceneImg, gl) &&
-                CreateSharedImage(width, height, VK_FORMAT_R8G8B8A8_UNORM, GL_RGBA8, true, mUiImg, gl))
+                CreateSharedImage(width, height, VK_FORMAT_R8G8B8A8_UNORM, GL_RGBA8, true, mUiImg, gl) &&
+                TransitionExternalImagesInitialLayout())
             {
                 mBackend = VkTransferBackend::ExtMemoryFd;
 
-                // Optional GL -> VK external semaphore for GPU-side synchronization
-                if (mVk->vkGetSemaphoreFdKHR && gl.glGenSemaphoresEXT && gl.glImportSemaphoreFdEXT && gl.glSignalSemaphoreEXT)
+                if (glHasSemExt && mVk->vkGetSemaphoreFdKHR &&
+                    gl.glGenSemaphoresEXT && gl.glImportSemaphoreFdEXT && gl.glSignalSemaphoreEXT)
                 {
                     VkExportSemaphoreCreateInfo esci{};
                     esci.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO;
@@ -1056,11 +1468,18 @@ namespace omwhdr
                         {
                             gl.glGetError();
                             gl.glGenSemaphoresEXT(1, &mGlSignalSem);
-                            gl.glImportSemaphoreFdEXT(mGlSignalSem, GL_HANDLE_TYPE_OPAQUE_FD_EXT, semFd);
-                            if (gl.glGetError() == GL_NO_ERROR)
-                                mUseExtSem = true;
+                            if (mGlSignalSem != 0)
+                            {
+                                gl.glImportSemaphoreFdEXT(mGlSignalSem, GL_HANDLE_TYPE_OPAQUE_FD_EXT, semFd);
+                                if (gl.glGetError() == GL_NO_ERROR)
+                                    mUseExtSem = true;
+                                else
+                                    close(semFd);
+                            }
                             else
+                            {
                                 close(semFd);
+                            }
                         }
                     }
                 }
@@ -1070,6 +1489,11 @@ namespace omwhdr
                 LogWarn("[Linux] GL_EXT_memory_object_fd init failed; falling back to PBO staging.");
                 DestroyTransferResources(&gl);
             }
+        }
+        else if (cfg.transferMode != TransferMode::Pbo)
+        {
+            LogInfo("[Linux] Skipping FD interop (uuidMatch=%d, glMemExt=%d); using PBO staging.",
+                mGlUuidMatched ? 1 : 0, glHasMemExt ? 1 : 0);
         }
 
         if (mBackend == VkTransferBackend::Unset)
@@ -1127,6 +1551,11 @@ namespace omwhdr
                 }
                 gl.glBindBuffer(GL_PIXEL_PACK_BUFFER, static_cast<GLuint>(prevPbo));
             }
+            if (!TransitionPboImagesInitialLayout())
+            {
+                if (gl.glBindFramebuffer) gl.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(prevDraw));
+                return false;
+            }
             mBackend = VkTransferBackend::Pbo;
         }
 
@@ -1158,12 +1587,14 @@ namespace omwhdr
         return true;
     }
 
-    bool VkHdrPresenter::Initialize(const LinuxWindowTarget& target, int width, int height, const GlInteropProcs& gl, const Config& cfg)
+    bool VkHdrPresenter::Initialize(
+        const SdlVulkanTarget& target, int width, int height, int swapInterval, const GlInteropProcs& gl, const Config& cfg)
     {
         Shutdown(&gl);
         mTarget = target;
         mWidth = width;
         mHeight = height;
+        mSwapInterval = swapInterval;
 
         if (!LoadVulkanLibrary())
             return false;
@@ -1171,24 +1602,34 @@ namespace omwhdr
             return false;
         if (!SelectPhysicalDeviceAndCreateDevice(gl))
             return false;
-        if (!CreateSwapchainAndRenderPass(width, height, cfg))
+        if (!CreateSwapchainAndRenderPass(width, height, swapInterval, cfg))
             return false;
         if (!CreateTransferResources(width, height, gl, cfg))
             return false;
 
         mInitialized = true;
+        mSwapchainValid = true;
         return true;
     }
 
-    bool VkHdrPresenter::Resize(int width, int height, const GlInteropProcs& gl, const Config& cfg)
+    bool VkHdrPresenter::Resize(int width, int height, int swapInterval, const GlInteropProcs& gl, const Config& cfg)
     {
         if (!mInitialized)
-            return Initialize(mTarget, width, height, gl, cfg);
+            return Initialize(mTarget, width, height, swapInterval, gl, cfg);
+
+        mSwapchainValid = false;
+        if (width < 64 || height < 64)
+            return false;
+
         mWidth = width;
         mHeight = height;
-        if (!CreateSwapchainAndRenderPass(width, height, cfg))
+        if (!CreateSwapchainAndRenderPass(width, height, swapInterval, cfg))
             return false;
-        return CreateTransferResources(width, height, gl, cfg);
+        if (!CreateTransferResources(width, height, gl, cfg))
+            return false;
+
+        mSwapchainValid = true;
+        return true;
     }
 
     void VkHdrPresenter::Shutdown(const GlInteropProcs* gl)
@@ -1199,7 +1640,6 @@ namespace omwhdr
         if (mDevice && mVk)
         {
             if (mInFlightFence) mVk->vkDestroyFence(mDevice, mInFlightFence, nullptr);
-            if (mRenderDoneSem) mVk->vkDestroySemaphore(mDevice, mRenderDoneSem, nullptr);
             if (mImageAvailSem) mVk->vkDestroySemaphore(mDevice, mImageAvailSem, nullptr);
             if (mCmdPool) mVk->vkDestroyCommandPool(mDevice, mCmdPool, nullptr);
             if (mPipeLayout) mVk->vkDestroyPipelineLayout(mDevice, mPipeLayout, nullptr);
@@ -1215,7 +1655,7 @@ namespace omwhdr
         }
 
         mInFlightFence = VK_NULL_HANDLE;
-        mRenderDoneSem = mImageAvailSem = VK_NULL_HANDLE;
+        mImageAvailSem = VK_NULL_HANDLE;
         mCmdPool = VK_NULL_HANDLE;
         mCmdBuf = VK_NULL_HANDLE;
         mPipeLayout = VK_NULL_HANDLE;
@@ -1228,6 +1668,8 @@ namespace omwhdr
         mSurface = VK_NULL_HANDLE;
         mInstance = VK_NULL_HANDLE;
         mInitialized = false;
+        mSwapchainValid = false;
+        mGlUuidMatched = false;
 
         delete mVk;
         mVk = nullptr;
@@ -1246,6 +1688,10 @@ namespace omwhdr
 
         if (mBackend == VkTransferBackend::ExtMemoryFd)
         {
+            const GLboolean scissorWasOn = gl.glIsEnabled ? gl.glIsEnabled(GL_SCISSOR_TEST) : GL_FALSE;
+            if (scissorWasOn && gl.glDisable)
+                gl.glDisable(GL_SCISSOR_TEST);
+
             gl.glBindFramebuffer(GL_READ_FRAMEBUFFER, sceneFbo);
             gl.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, mSceneImg.glFbo);
             gl.glBlitFramebuffer(0, 0, mWidth, mHeight, 0, 0, mWidth, mHeight, GL_COLOR_BUFFER_BIT, GL_NEAREST);
@@ -1257,11 +1703,14 @@ namespace omwhdr
                 gl.glBlitFramebuffer(0, 0, mWidth, mHeight, 0, 0, mWidth, mHeight, GL_COLOR_BUFFER_BIT, GL_NEAREST);
             }
 
+            if (scissorWasOn && gl.glEnable)
+                gl.glEnable(GL_SCISSOR_TEST);
+
             if (mUseExtSem && mGlSignalSem && gl.glSignalSemaphoreEXT)
             {
                 GLuint texs[2] = { mSceneImg.glTex, mUiImg.glTex };
                 GLenum layouts[2] = { GL_LAYOUT_GENERAL_EXT, GL_LAYOUT_GENERAL_EXT };
-                gl.glSignalSemaphoreEXT(mGlSignalSem, 0, nullptr, hasUiOverlay ? 2u : 1u, texs, layouts);
+                gl.glSignalSemaphoreEXT(mGlSignalSem, 0, nullptr, 2u, texs, layouts);
                 gl.glFlush();
             }
             else
@@ -1274,7 +1723,22 @@ namespace omwhdr
             const int cur = mPboIdx;
             const int prev = 1 - mPboIdx;
             GLint prevPbo = 0;
+            GLint packAlign = 4, packRowLen = 0, packSkipRows = 0, packSkipPix = 0, packSwap = 0;
             gl.glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &prevPbo);
+            gl.glGetIntegerv(GL_PACK_ALIGNMENT, &packAlign);
+            gl.glGetIntegerv(GL_PACK_ROW_LENGTH, &packRowLen);
+            gl.glGetIntegerv(GL_PACK_SKIP_ROWS, &packSkipRows);
+            gl.glGetIntegerv(GL_PACK_SKIP_PIXELS, &packSkipPix);
+            gl.glGetIntegerv(GL_PACK_SWAP_BYTES, &packSwap);
+
+            if (gl.glPixelStorei)
+            {
+                gl.glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                gl.glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+                gl.glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+                gl.glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+                gl.glPixelStorei(GL_PACK_SWAP_BYTES, 0);
+            }
 
             gl.glBindFramebuffer(GL_READ_FRAMEBUFFER, sceneFbo);
             gl.glBindBuffer(GL_PIXEL_PACK_BUFFER, mScenePbo[cur]);
@@ -1302,6 +1766,15 @@ namespace omwhdr
                     gl.glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
                 }
             }
+
+            if (gl.glPixelStorei)
+            {
+                gl.glPixelStorei(GL_PACK_ALIGNMENT, packAlign);
+                gl.glPixelStorei(GL_PACK_ROW_LENGTH, packRowLen);
+                gl.glPixelStorei(GL_PACK_SKIP_ROWS, packSkipRows);
+                gl.glPixelStorei(GL_PACK_SKIP_PIXELS, packSkipPix);
+                gl.glPixelStorei(GL_PACK_SWAP_BYTES, packSwap);
+            }
             gl.glBindBuffer(GL_PIXEL_PACK_BUFFER, static_cast<GLuint>(prevPbo));
             mPboIdx = prev;
             mPboPrimed = true;
@@ -1309,23 +1782,57 @@ namespace omwhdr
 
         gl.glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prevRead));
         gl.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(prevDraw));
-        return true;
+        return mBackend != VkTransferBackend::Unset;
     }
 
-    bool VkHdrPresenter::RenderAndPresent(bool sceneIsLinearHdr, bool hasUiOverlay, const Config& cfg)
+    bool VkHdrPresenter::Present(
+        const GlInteropProcs& gl,
+        GLuint sceneFbo,
+        GLuint uiFbo,
+        bool sceneIsLinearHdr,
+        bool hasUiOverlay,
+        const Config& cfg)
     {
-        mVk->vkWaitForFences(mDevice, 1, &mInFlightFence, VK_TRUE, UINT64_MAX);
-        mVk->vkResetFences(mDevice, 1, &mInFlightFence);
+        if (!IsSwapchainValid())
+            return false;
 
+        // 1. Wait for previous Vulkan frame to finish BEFORE touching shared images / staging buffers (fixes H1).
+        VkResult wr = mVk->vkWaitForFences(mDevice, 1, &mInFlightFence, VK_TRUE, kWaitTimeoutNs);
+        if (wr == VK_TIMEOUT)
+        {
+            LogWarn("[Linux] vkWaitForFences timed out; skipping frame.");
+            return true;
+        }
+        if (wr != VK_SUCCESS)
+            return false;
+
+        // 2. Acquire swapchain image BEFORE resetting fence or signaling GL->VK semaphore (fixes C3 + H1).
         uint32_t imgIdx = 0;
-        VkResult ar = mVk->vkAcquireNextImageKHR(mDevice, mSwapchain, UINT64_MAX, mImageAvailSem, VK_NULL_HANDLE, &imgIdx);
-        if (ar == VK_ERROR_OUT_OF_DATE_KHR)
+        VkResult ar = mVk->vkAcquireNextImageKHR(mDevice, mSwapchain, kWaitTimeoutNs, mImageAvailSem, VK_NULL_HANDLE, &imgIdx);
+        if (ar == VK_TIMEOUT)
+            return true; // Window hidden/occluded on Wayland: keep fence signaled and skip frame.
+        if (ar == VK_ERROR_OUT_OF_DATE_KHR || (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR))
             return false;
-        if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR)
+
+        // 3. Now safe for OpenGL to overwrite the shared image / staging buffer.
+        const bool wasPboPrimed = mPboPrimed;
+        if (!TransferFrame(gl, sceneFbo, uiFbo, hasUiOverlay))
             return false;
+
+        const bool effectiveSceneLinearHdr = (mBackend == VkTransferBackend::Pbo && wasPboPrimed)
+            ? mPboPrevSceneIsLinearHdr : sceneIsLinearHdr;
+        const bool effectiveHasUiOverlay = (mBackend == VkTransferBackend::Pbo && wasPboPrimed)
+            ? mPboPrevHasUiOverlay : hasUiOverlay;
+        if (mBackend == VkTransferBackend::Pbo)
+        {
+            mPboPrevSceneIsLinearHdr = sceneIsLinearHdr;
+            mPboPrevHasUiOverlay = hasUiOverlay;
+        }
 
         mVk->vkResetCommandBuffer(mCmdBuf, 0);
-        VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr };
+        VkCommandBufferBeginInfo bi{
+            VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr
+        };
         mVk->vkBeginCommandBuffer(mCmdBuf, &bi);
 
         if (mBackend == VkTransferBackend::Pbo)
@@ -1355,25 +1862,29 @@ namespace omwhdr
                 mVk->vkCmdPipelineBarrier(mCmdBuf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b2);
             };
             stageCopy(mSceneStageBuf, mSceneImg.image);
-            if (hasUiOverlay)
+            if (effectiveHasUiOverlay)
                 stageCopy(mUiStageBuf, mUiImg.image);
         }
-        else if (!mImagesInitializedLayout)
+        else if (mBackend == VkTransferBackend::ExtMemoryFd)
         {
-            VkImageMemoryBarrier bs[2]{};
+            // Acquire external ownership from OpenGL; srcStageMask matches mGlToVkSem wait stage (fixes H-c).
+            VkImageMemoryBarrier acq[2]{};
             for (int i = 0; i < 2; ++i)
             {
-                bs[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-                bs[i].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-                bs[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
-                bs[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                bs[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                bs[i].image = (i == 0) ? mSceneImg.image : mUiImg.image;
-                bs[i].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-                bs[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                acq[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                acq[i].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+                acq[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                acq[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+                acq[i].dstQueueFamilyIndex = mQueueFamily;
+                acq[i].image = (i == 0) ? mSceneImg.image : mUiImg.image;
+                acq[i].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+                acq[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
             }
-            mVk->vkCmdPipelineBarrier(mCmdBuf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 2, bs);
-            mImagesInitializedLayout = true;
+            mVk->vkCmdPipelineBarrier(
+                mCmdBuf,
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                0, 0, nullptr, 0, nullptr, 2, acq);
         }
 
         VkRenderPassBeginInfo rpbi{};
@@ -1394,18 +1905,42 @@ namespace omwhdr
         PushConstants pc{};
         pc.fallbackUiNits = cfg.uiPaperWhiteNits;
         pc.fallbackSdrNits = cfg.fallbackSdrPaperWhiteNits;
-        pc.sceneIsLinearHdr = sceneIsLinearHdr ? 1u : 0u;
-        pc.hasUiOverlay = hasUiOverlay ? 1u : 0u;
+        pc.sceneIsLinearHdr = effectiveSceneLinearHdr ? 1u : 0u;
+        pc.hasUiOverlay = effectiveHasUiOverlay ? 1u : 0u;
         pc.outMode = mOutMode;
         mVk->vkCmdPushConstants(mCmdBuf, mPipeLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
         mVk->vkCmdDraw(mCmdBuf, 3, 1, 0, 0);
 
         mVk->vkCmdEndRenderPass(mCmdBuf);
+
+        if (mBackend == VkTransferBackend::ExtMemoryFd)
+        {
+            // Release external ownership back to OpenGL (fixes M2).
+            VkImageMemoryBarrier rel[2]{};
+            for (int i = 0; i < 2; ++i)
+            {
+                rel[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                rel[i].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+                rel[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                rel[i].srcQueueFamilyIndex = mQueueFamily;
+                rel[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+                rel[i].image = (i == 0) ? mSceneImg.image : mUiImg.image;
+                rel[i].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+                rel[i].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            }
+            mVk->vkCmdPipelineBarrier(
+                mCmdBuf,
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                0, 0, nullptr, 0, nullptr, 2, rel);
+        }
+
         mVk->vkEndCommandBuffer(mCmdBuf);
 
         VkSemaphore waitSems[2] = { mImageAvailSem, mGlToVkSem };
         VkPipelineStageFlags waitStages[2] = { VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT };
         const uint32_t waitCount = (mBackend == VkTransferBackend::ExtMemoryFd && mUseExtSem && mGlToVkSem) ? 2u : 1u;
+        VkSemaphore renderDoneSem = mRenderDoneSems[imgIdx];
 
         VkSubmitInfo si{};
         si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -1415,33 +1950,27 @@ namespace omwhdr
         si.commandBufferCount = 1;
         si.pCommandBuffers = &mCmdBuf;
         si.signalSemaphoreCount = 1;
-        si.pSignalSemaphores = &mRenderDoneSem;
+        si.pSignalSemaphores = &renderDoneSem;
+
+        // 4. Reset fence ONLY immediately before vkQueueSubmit; recreate if submit fails (fixes C3).
+        mVk->vkResetFences(mDevice, 1, &mInFlightFence);
         if (mVk->vkQueueSubmit(mQueue, 1, &si, mInFlightFence) != VK_SUCCESS)
+        {
+            LogError("[Linux] vkQueueSubmit failed; recreating fence.");
+            RecreateInFlightFenceSignaled();
             return false;
+        }
 
         VkPresentInfoKHR pi{};
         pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
         pi.waitSemaphoreCount = 1;
-        pi.pWaitSemaphores = &mRenderDoneSem;
+        pi.pWaitSemaphores = &renderDoneSem;
         pi.swapchainCount = 1;
         pi.pSwapchains = &mSwapchain;
         pi.pImageIndices = &imgIdx;
         VkResult pr = mVk->vkQueuePresentKHR(mQueue, &pi);
-        return (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR);
-    }
-
-    bool VkHdrPresenter::Present(
-        const GlInteropProcs& gl,
-        GLuint sceneFbo,
-        GLuint uiFbo,
-        bool sceneIsLinearHdr,
-        bool hasUiOverlay,
-        const Config& cfg)
-    {
-        if (!mInitialized)
+        if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR || ar == VK_SUBOPTIMAL_KHR)
             return false;
-        if (!TransferFrame(gl, sceneFbo, uiFbo, hasUiOverlay))
-            return false;
-        return RenderAndPresent(sceneIsLinearHdr, hasUiOverlay, cfg);
+        return pr == VK_SUCCESS;
     }
 }
