@@ -25,6 +25,8 @@ using GLuint64 = std::uint64_t;
 #define GL_READ_FRAMEBUFFER_BINDING       0x8CAA
 #define GL_RENDERBUFFER                   0x8D41
 #define GL_COLOR_ATTACHMENT0              0x8CE0
+#define GL_COLOR_ATTACHMENT1              0x8CE1
+#define GL_CURRENT_PROGRAM                0x8B8D
 #define GL_DEPTH_STENCIL_ATTACHMENT       0x821A
 #define GL_DEPTH24_STENCIL8               0x88F0
 #define GL_FRAMEBUFFER_COMPLETE           0x8CD5
@@ -85,6 +87,7 @@ using PFNGLBINDFRAMEBUFFERPROC = void(APIENTRY*)(GLenum target, GLuint framebuff
 using PFNGLFRAMEBUFFERTEXTURE2DPROC = void(APIENTRY*)(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level);
 using PFNGLFRAMEBUFFERRENDERBUFFERPROC = void(APIENTRY*)(GLenum target, GLenum attachment, GLenum renderbuffertarget, GLuint renderbuffer);
 using PFNGLCHECKFRAMEBUFFERSTATUSPROC = GLenum(APIENTRY*)(GLenum target);
+using PFNGLDRAWBUFFERSPROC = void(APIENTRY*)(GLsizei n, const GLenum* bufs);
 using PFNGLBLITFRAMEBUFFERPROC = void(APIENTRY*)(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1, GLbitfield mask, GLenum filter);
 
 using PFNGLGENRENDERBUFFERSPROC = void(APIENTRY*)(GLsizei n, GLuint* renderbuffers);

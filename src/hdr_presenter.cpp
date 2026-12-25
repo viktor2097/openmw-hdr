@@ -77,6 +77,14 @@ float3 EncodeDisplay(float3 v, bool gamma22)
     return sign(v) * enc;
 }
 
+// Replaces NaN with 0 and bounds everything else to +-10,000 nits, which also catches infinities. Finite colours
+// inside that range, including negative scRGB components, pass through unchanged.
+float3 SanitizeScRgb(float3 v)
+{
+    bool3 isNan = (asuint(v) & 0x7FFFFFFF) > 0x7F800000;
+    return isNan ? 0.0 : clamp(v, -125.0, 125.0);
+}
+
 float3 Rec709ToRec2020(float3 c)
 {
     static const float3x3 m = float3x3(
@@ -111,8 +119,7 @@ float4 PSMain(VSOut inp) : SV_Target0
 
     if (cSceneIsLinearHdr != 0)
     {
-        // The floor only bounds far-out-of-gamut values (and NaN) that a user's ReShade effect may write.
-        scRgb = max(rawScene.rgb, -0.5);
+        scRgb = SanitizeScRgb(rawScene.rgb);
         // true_hdr.omwfx alpha: magnitude = UI brightness in nits, sign = decode (negative: piecewise sRGB).
         float uiNits = abs(rawScene.a);
         if (uiNits >= 10.0 && uiNits <= 2000.0)
@@ -992,7 +999,7 @@ float4 PSMain(VSOut inp) : SV_Target0
         }
     }
 
-    bool HdrPresenter::TransferFrame(const GlProcs& gl, GLuint sceneFbo, GLuint uiFbo, bool hasUiOverlay)
+    bool HdrPresenter::TransferFrame(const GlProcs& gl, GLuint sceneFbo, GLuint uiFbo, bool hasUiOverlay, bool uploadUiOverlay)
     {
         // Save GL FBO/scissor state we touch
         GLint prevReadFbo = 0, prevDrawFbo = 0;
@@ -1081,7 +1088,7 @@ float4 PSMain(VSOut inp) : SV_Target0
                 gl.glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
             }
 
-            if (hasUiOverlay)
+            if (uploadUiOverlay)
             {
                 gl.glBindBuffer(GL_PIXEL_PACK_BUFFER, mUiPbos[readIdx]);
                 if (void* src = gl.glMapBuffer(GL_PIXEL_PACK_BUFFER, GL_READ_ONLY))
@@ -1181,10 +1188,19 @@ float4 PSMain(VSOut inp) : SV_Target0
         if (!mInitialized)
             return false;
 
-        if (!TransferFrame(gl, sceneFbo, uiFbo, hasUiOverlay))
+        // With the PBO backend the pixels on screen are the previous frame's, so composite them with its flags.
+        const bool lagged = (mBackend == ActiveTransferBackend::Pbo && mPboPrimed);
+        const bool shownSceneIsLinearHdr = lagged ? mPboPrevSceneIsLinearHdr : sceneIsLinearHdr;
+        const bool shownHasUiOverlay = lagged ? mPboPrevHasUiOverlay : hasUiOverlay;
+        const bool shownUiColorKeyBlack = lagged ? mPboPrevUiColorKeyBlack : uiColorKeyBlack;
+        mPboPrevSceneIsLinearHdr = sceneIsLinearHdr;
+        mPboPrevHasUiOverlay = hasUiOverlay;
+        mPboPrevUiColorKeyBlack = uiColorKeyBlack;
+
+        if (!TransferFrame(gl, sceneFbo, uiFbo, hasUiOverlay, shownHasUiOverlay))
             return false;
 
-        return RenderAndPresentD3D(sceneIsLinearHdr, hasUiOverlay, syncInterval, cfg, uiColorKeyBlack);
+        return RenderAndPresentD3D(shownSceneIsLinearHdr, shownHasUiOverlay, syncInterval, cfg, shownUiColorKeyBlack);
     }
 
     void HdrPresenter::Shutdown(const GlProcs* gl)

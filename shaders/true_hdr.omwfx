@@ -205,9 +205,16 @@ shared {
         return dot(c, vec3(0.2126, 0.7152, 0.0722));
     }
 
+    // Clamps to [0, hi] with comparisons only: NaN fails every comparison and becomes 0, +Inf becomes hi.
+    float clamp_finite(float x, float hi)
+    {
+        return (x > 0.0) ? ((x < hi) ? x : hi) : 0.0;
+    }
+
     vec3 srgb_to_linear_extended(vec3 c, bool useGamma22)
     {
-        vec3 s = max(c, vec3(0.0));
+        // 65504 is the largest value the FP16 scene buffer holds, so no finite input is changed.
+        vec3 s = vec3(clamp_finite(c.r, 65504.0), clamp_finite(c.g, 65504.0), clamp_finite(c.b, 65504.0));
         if (useGamma22)
             return pow(s, vec3(2.2));
         vec3 lo = s / 12.92;
@@ -223,6 +230,25 @@ shared {
     vec3 rcas_to_scrgb(vec3 g, float peakScRgb)
     {
         return pow(clamp(g, 0.0, 1.0), vec3(2.2)) * peakScRgb;
+    }
+
+    // Display-encoded SDR version of a final scRGB colour: paper white maps to SDR white, and the largest channel
+    // rolls off from 0.85 toward 1.0 so highlights keep some gradation (the same mapping as the Linux compositor's
+    // SDR output). Encoded with the transfer the scene was decoded with, so colours below the roll-off come back
+    // as the values OpenMW rendered.
+    vec3 scrgb_to_sdr(vec3 scRgb, float paperWhiteNits, bool useGamma22)
+    {
+        vec3 c = max(scRgb, vec3(0.0)) * (80.0 / max(paperWhiteNits, 1.0));
+        float m = max(c.r, max(c.g, c.b));
+        const float shoulder = 0.85;
+        if (m > shoulder)
+        {
+            float excess = m - shoulder;
+            c *= (shoulder + (1.0 - shoulder) * (excess / (excess + (1.0 - shoulder)))) / m;
+        }
+        if (useGamma22)
+            return pow(c, vec3(1.0 / 2.2));
+        return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
     }
 
     // ---- OKLab (Bjorn Ottosson, 2020), linear BT.709 <-> OKLab ----
@@ -395,13 +421,13 @@ shared {
     {
         if (nits <= paperWhite)
             return vec3(clamp(nits / max(paperWhite, 1.0), 0.0, 1.0) * 0.45);
+        if (nits >= peak * 0.96)
+            return vec3(1.0, 0.0, 1.0);
         if (nits < 400.0)
             return mix(vec3(0.0, 0.6, 0.9), vec3(0.0, 0.9, 0.4), (nits - paperWhite) / max(400.0 - paperWhite, 1.0));
         if (nits < 700.0)
             return mix(vec3(0.0, 0.9, 0.4), vec3(0.95, 0.9, 0.0), (nits - 400.0) / 300.0);
-        if (nits < peak * 0.96)
-            return mix(vec3(0.95, 0.9, 0.0), vec3(1.0, 0.15, 0.05), clamp((nits - 700.0) / max(peak * 0.96 - 700.0, 1.0), 0.0, 1.0));
-        return vec3(1.0, 0.0, 1.0);
+        return mix(vec3(0.95, 0.9, 0.0), vec3(1.0, 0.15, 0.05), clamp((nits - 700.0) / max(peak * 0.96 - 700.0, 1.0), 0.0, 1.0));
     }
 }
 
@@ -511,6 +537,21 @@ fragment hdr_tonemap(rt1 = RT_Bloom1, rt2 = RT_BloomUp2) {
 fragment hdr_rcas {
     omw_In vec2 omw_TexCoord;
 
+    // Set to 1 by the Windows add-on while HDR presentation is off (Ctrl+Alt+H, or Windows HDR disabled); the pass
+    // then writes SDR. Nothing else sets it, so it is 0 otherwise.
+    uniform float omwHdrSdrOutput;
+
+    // The pass has a second output. OpenMW compiles passes as GLSL 3.30 where the driver supports it and as
+    // GLSL 1.20 otherwise, and the two name fragment outputs differently.
+#if __VERSION__ >= 330
+    layout(location = 1) out vec4 omwSdrCopy;
+    #define OMW_HDR_OUTPUT omw_FragColor
+    #define OMW_SDR_COPY omwSdrCopy
+#else
+    #define OMW_HDR_OUTPUT gl_FragData[0]
+    #define OMW_SDR_COPY gl_FragData[1]
+#endif
+
     void main()
     {
         // Marker the add-on searches this pass's source for: everything drawn after it is MyGUI.
@@ -571,15 +612,22 @@ fragment hdr_rcas {
             scRgb = nit_heatmap(outNits, uPaperWhiteNits, uPeakNits) * (uPaperWhiteNits / 80.0);
         }
 
-        // Alpha carries per-frame settings to the add-on's compositor: magnitude = UI brightness in nits,
-        // sign = decode (positive: gamma 2.2, negative: piecewise sRGB).
-        omw_FragColor = vec4(scRgb, uGamma22Decode ? uUiPaperWhiteNits : -uUiPaperWhiteNits);
+        vec4 sdr = vec4(scrgb_to_sdr(scRgb, uPaperWhiteNits, uGamma22Decode), 1.0);
+
+        // The first output is what gets shown. In HDR its alpha carries per-frame settings to the add-on's
+        // compositor: magnitude = UI brightness in nits, sign = decode (positive: gamma 2.2, negative: piecewise
+        // sRGB). The second is an SDR copy the Windows add-on captures for screenshots and save thumbnails; it is
+        // dropped wherever the pass is drawn to a single target.
+        OMW_HDR_OUTPUT = (omwHdrSdrOutput > 0.5)
+            ? sdr
+            : vec4(scRgb, uGamma22Decode ? uUiPaperWhiteNits : -uUiPaperWhiteNits);
+        OMW_SDR_COPY = sdr;
     }
 }
 
 technique {
     description = "Native HDR output for OpenMW 0.49+, with optional bloom and peak-normalized RCAS sharpening. Place last in the shader chain.";
-    version = "1.6.0";
+    version = "1.6.1";
     author = "openmw-true-hdr";
     passes = bloom_down1, bloom_down2, bloom_down3, bloom_down4, bloom_up3, bloom_up2, hdr_tonemap, hdr_rcas;
 }

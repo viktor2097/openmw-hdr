@@ -132,7 +132,7 @@ namespace omwhdr
         bool InitExtMemoryTransfer(int width, int height, const GlProcs& gl);
         bool InitPboTransfer(int width, int height, const GlProcs& gl);
 
-        bool TransferFrame(const GlProcs& gl, GLuint sceneFbo, GLuint uiFbo, bool hasUiOverlay);
+        bool TransferFrame(const GlProcs& gl, GLuint sceneFbo, GLuint uiFbo, bool hasUiOverlay, bool uploadUiOverlay);
         bool RenderAndPresentD3D(bool sceneIsLinearHdr, bool hasUiOverlay, int syncInterval, const Config& cfg, bool uiColorKeyBlack);
 
         HWND mTargetHwnd = nullptr;
@@ -186,5 +186,9 @@ namespace omwhdr
         GLuint mUiPbos[2] = { 0, 0 };
         int mPboIndex = 0;
         bool mPboPrimed = false;
+        // The PBO backend shows the previous frame's pixels, so it also keeps that frame's flags.
+        bool mPboPrevSceneIsLinearHdr = false;
+        bool mPboPrevHasUiOverlay = false;
+        bool mPboPrevUiColorKeyBlack = false;
     };
 }

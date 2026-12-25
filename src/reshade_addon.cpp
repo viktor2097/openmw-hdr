@@ -18,6 +18,7 @@
 #include <unordered_set>
 
 #include "config.hpp"
+#include "fullscreen_guard.hpp"
 #include "hdr_presenter.hpp"
 #include "omw_shader_patch.hpp"
 
@@ -40,6 +41,7 @@ namespace
     {
         omwhdr::GlProcs gl{};
         PFNGLGETFRAMEBUFFERATTACHMENTPARAMETERIVPROC glGetFramebufferAttachmentParameteriv = nullptr;
+        PFNGLDRAWBUFFERSPROC glDrawBuffers = nullptr;
         omwhdr::HdrPresenter presenter;
         reshade::api::effect_runtime* runtime = nullptr;
 
@@ -71,6 +73,7 @@ namespace
         std::unordered_set<uint64_t> trueHdrPipelines;
         std::unordered_map<uint64_t, bool> trueHdrStaticEmissive;
         std::unordered_map<uint64_t, GLint> trueHdrEmissiveToggleLoc;
+        std::unordered_map<uint64_t, GLint> trueHdrSdrOutputLoc;
         std::unordered_map<uint64_t, GLint> emissiveBoostUniformLoc;
 
         GLuint hdrSceneFbo = 0;
@@ -78,6 +81,10 @@ namespace
         GLuint uiOverlayFbo = 0;
         GLuint uiOverlayTex = 0;
         GLuint depthStencilRbo = 0;
+        // SDR copy of the scene: second colour attachment of hdrSceneFbo, written by true_hdr.omwfx's final pass.
+        // sdrReadFbo is bound as the read framebuffer so OpenMW's screenshots and save thumbnails read it.
+        GLuint sdrCopyTex = 0;
+        GLuint sdrReadFbo = 0;
         int fboW = 0;
         int fboH = 0;
 
@@ -87,6 +94,11 @@ namespace
         GLuint reshadeEffectFbo = 0;
         int reshadeEffectW = 0;
         int reshadeEffectH = 0;
+
+        // Full-screen guard: what has been logged so far, and until when the display's HDR state is polled faster.
+        uint32_t guardClearsLogged = 0;
+        uint32_t guardRestoresLogged = 0;
+        uint64_t hdrFastPollUntilFrame = 0;
 
         bool IsHdrEffectivelyEnabled() const { return userHdrEnabled && displayHdrActive; }
 
@@ -177,6 +189,7 @@ namespace
         loadExt(g.glCheckFramebufferStatus, "glCheckFramebufferStatus", "glCheckFramebufferStatusEXT");
         loadExt(g.glBlitFramebuffer, "glBlitFramebuffer", "glBlitFramebufferEXT");
         loadExt(g_state.glGetFramebufferAttachmentParameteriv, "glGetFramebufferAttachmentParameteriv", "glGetFramebufferAttachmentParameterivEXT");
+        loadExt(g_state.glDrawBuffers, "glDrawBuffers", "glDrawBuffersARB");
         loadExt(g.glGenRenderbuffers, "glGenRenderbuffers", "glGenRenderbuffersEXT");
         loadExt(g.glDeleteRenderbuffers, "glDeleteRenderbuffers", "glDeleteRenderbuffersEXT");
         loadExt(g.glBindRenderbuffer, "glBindRenderbuffer", "glBindRenderbufferEXT");
@@ -321,6 +334,8 @@ namespace
         auto& g = g_state.gl;
         if (g_state.hdrSceneFbo && g.glDeleteFramebuffers) { g.glDeleteFramebuffers(1, &g_state.hdrSceneFbo); g_state.hdrSceneFbo = 0; }
         if (g_state.uiOverlayFbo && g.glDeleteFramebuffers) { g.glDeleteFramebuffers(1, &g_state.uiOverlayFbo); g_state.uiOverlayFbo = 0; }
+        if (g_state.sdrReadFbo && g.glDeleteFramebuffers) { g.glDeleteFramebuffers(1, &g_state.sdrReadFbo); g_state.sdrReadFbo = 0; }
+        if (g_state.sdrCopyTex && g.glDeleteTextures) { g.glDeleteTextures(1, &g_state.sdrCopyTex); g_state.sdrCopyTex = 0; }
         if (g_state.hdrSceneTex && g.glDeleteTextures) { g.glDeleteTextures(1, &g_state.hdrSceneTex); g_state.hdrSceneTex = 0; }
         if (g_state.uiOverlayTex && g.glDeleteTextures) { g.glDeleteTextures(1, &g_state.uiOverlayTex); g_state.uiOverlayTex = 0; }
         if (g_state.depthStencilRbo && g.glDeleteRenderbuffers) { g.glDeleteRenderbuffers(1, &g_state.depthStencilRbo); g_state.depthStencilRbo = 0; }
@@ -381,6 +396,33 @@ namespace
         if (g_state.depthStencilRbo && g.glFramebufferRenderbuffer)
             g.glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, g_state.depthStencilRbo);
         GLenum stUi = g.glCheckFramebufferStatus(GL_FRAMEBUFFER);
+
+        // Optional: without glDrawBuffers the SDR copy is skipped and default-framebuffer reads stay as they were.
+        if (g_state.glDrawBuffers && stScene == GL_FRAMEBUFFER_COMPLETE)
+        {
+            g.glGenTextures(1, &g_state.sdrCopyTex);
+            g.glBindTexture(GL_TEXTURE_2D, g_state.sdrCopyTex);
+            g.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            g.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            g.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+
+            g.glGenFramebuffers(1, &g_state.sdrReadFbo);
+            g.glBindFramebuffer(GL_FRAMEBUFFER, g_state.sdrReadFbo);
+            g.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_state.sdrCopyTex, 0);
+            const GLenum stRead = g.glCheckFramebufferStatus(GL_FRAMEBUFFER);
+
+            // hdrSceneFbo keeps drawing to attachment 0 only; attachment 1 is enabled just for the final pass.
+            g.glBindFramebuffer(GL_FRAMEBUFFER, g_state.hdrSceneFbo);
+            g.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, g_state.sdrCopyTex, 0);
+            if (stRead != GL_FRAMEBUFFER_COMPLETE || g.glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+            {
+                g.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, 0, 0);
+                g.glDeleteFramebuffers(1, &g_state.sdrReadFbo);
+                g.glDeleteTextures(1, &g_state.sdrCopyTex);
+                g_state.sdrReadFbo = 0;
+                g_state.sdrCopyTex = 0;
+            }
+        }
 
         g.glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex));
         if (g.glBindRenderbuffer)
@@ -464,6 +506,32 @@ namespace
         }
     }
 
+    // Keeps the game's full-screen window composited for as long as the user has HDR switched on. Whether the
+    // display reports HDR right now is deliberately not asked: it stops reporting it exactly when this is needed.
+    void UpdateFullscreenGuard(HWND hwnd)
+    {
+        namespace guard = omwhdr::fullscreen_guard;
+        // Switched off in the INI: nothing is changed, and anything changed before the reload is put back.
+        guard::Update(hwnd, g_state.userHdrEnabled && omwhdr::GetConfig().fullscreenHdrGuard);
+
+        const uint32_t clears = guard::ClearCount();
+        if (clears != g_state.guardClearsLogged)
+        {
+            // The display may have dropped out of HDR before this took effect; look again soon and often.
+            g_state.hdrFastPollUntilFrame = g_state.frameCounter + 600;
+            if (g_state.guardClearsLogged < 8)
+                omwhdr::LogInfo("[HDR] Full-screen window: removed WS_POPUP so the OpenGL driver leaves it in desktop composition and Windows HDR stays on (%u)", clears);
+            g_state.guardClearsLogged = clears;
+        }
+        const uint32_t restores = guard::RestoreCount();
+        if (restores != g_state.guardRestoresLogged)
+        {
+            if (g_state.guardRestoresLogged < 8)
+                omwhdr::LogInfo("[HDR] Full-screen window: HDR is switched off, WS_POPUP restored (%u)", restores);
+            g_state.guardRestoresLogged = restores;
+        }
+    }
+
     void OnInitSwapchain(reshade::api::swapchain* swapchain, bool /*resize*/)
     {
         if (swapchain->get_device()->get_api() != reshade::api::device_api::opengl)
@@ -476,6 +544,9 @@ namespace
         g_state.hwnd = hwnd;
         g_state.width = static_cast<int>(desc.texture.width);
         g_state.height = static_cast<int>(desc.texture.height);
+        // Before anything is presented: once a full-screen frame has gone out past the compositor, the display
+        // has already left HDR and takes a moment to come back.
+        UpdateFullscreenGuard(hwnd);
         g_state.displayHdrActive = omwhdr::HdrPresenter::IsDisplayHdrActive(hwnd);
 
         if (g_state.IsHdrEffectivelyEnabled() && g_state.width >= 160 && g_state.height >= 120)
@@ -491,6 +562,7 @@ namespace
             DestroyReshadeEffectTarget(swapchain->get_device());
             g_state.presenter.Shutdown(g_state.glLoaded ? &g_state.gl : nullptr);
             DestroyVirtualFbos();
+            omwhdr::fullscreen_guard::Shutdown();
         }
     }
 
@@ -606,6 +678,9 @@ namespace
                     const GLint tLoc = g_state.gl.glGetUniformLocation(glProg, "uHdrEmissiveBoost");
                     if (tLoc >= 0)
                         g_state.trueHdrEmissiveToggleLoc[pipeline.handle] = tLoc;
+                    const GLint sLoc = g_state.gl.glGetUniformLocation(glProg, "omwHdrSdrOutput");
+                    if (sLoc >= 0)
+                        g_state.trueHdrSdrOutputLoc[pipeline.handle] = sLoc;
                 }
                 const omwhdr::TrueHdrStatics statics = omwhdr::ParseTrueHdrStatics(src);
                 if (statics.emissiveBoost)
@@ -629,6 +704,7 @@ namespace
         g_state.trueHdrPipelines.erase(pipeline.handle);
         g_state.trueHdrStaticEmissive.erase(pipeline.handle);
         g_state.trueHdrEmissiveToggleLoc.erase(pipeline.handle);
+        g_state.trueHdrSdrOutputLoc.erase(pipeline.handle);
         g_state.emissiveBoostUniformLoc.erase(pipeline.handle);
         if (g_state.currentPipeline == pipeline.handle)
             g_state.currentPipeline = 0;
@@ -680,17 +756,17 @@ namespace
         uint32_t first_vertex,
         uint32_t /*first_instance*/)
     {
-        if (g_state.inInternalCall || !g_state.glLoaded || !g_state.virtualFboActiveThisFrame || cmd_list->get_device()->get_api() != reshade::api::device_api::opengl)
+        if (g_state.inInternalCall || !g_state.glLoaded || cmd_list->get_device()->get_api() != reshade::api::device_api::opengl)
             return false;
 
         if (!g_state.uiOverlayActive && g_state.currentPipeline != 0 &&
             g_state.trueHdrPipelines.count(g_state.currentPipeline) > 0)
         {
+            const GLuint glProg = static_cast<GLuint>(g_state.currentPipeline & 0xFFFFFFFFu);
             auto it = g_state.trueHdrEmissiveToggleLoc.find(g_state.currentPipeline);
             if (it != g_state.trueHdrEmissiveToggleLoc.end() && g_state.gl.glGetUniformiv)
             {
                 GLint toggleVal = 0;
-                const GLuint glProg = static_cast<GLuint>(g_state.currentPipeline & 0xFFFFFFFFu);
                 g_state.gl.glGetUniformiv(glProg, it->second, &toggleVal);
                 g_state.emissiveBoostEnabled = (toggleVal != 0);
             }
@@ -700,18 +776,43 @@ namespace
                 if (stIt != g_state.trueHdrStaticEmissive.end())
                     g_state.emissiveBoostEnabled = stIt->second;
             }
+
+            // Frames that are not going to the HDR presenter get SDR straight from the pass.
+            auto sdrIt = g_state.trueHdrSdrOutputLoc.find(g_state.currentPipeline);
+            GLint boundProg = 0;
+            g_state.gl.glGetIntegerv(GL_CURRENT_PROGRAM, &boundProg);
+            if (sdrIt != g_state.trueHdrSdrOutputLoc.end() && g_state.gl.glUniform1f && static_cast<GLuint>(boundProg) == glProg)
+                g_state.gl.glUniform1f(sdrIt->second, g_state.virtualFboActiveThisFrame ? 0.0f : 1.0f);
+
+            if (!g_state.virtualFboActiveThisFrame)
+                return false;
+
             g_state.sawTrueHdrThisFrame = true;
             if (g_state.logicalBackbufferBound && instance_count <= 1)
             {
-                // Execute true_hdr.omwfx's final fullscreen triangle into hdrSceneFbo, then switch to uiOverlayFbo.
+                // Execute true_hdr.omwfx's final fullscreen triangle into hdrSceneFbo (plus its SDR copy), then
+                // switch to uiOverlayFbo.
                 InternalCallGuard guard;
-                g_state.gl.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_state.hdrSceneFbo);
-                g_state.gl.glDrawArrays(GL_TRIANGLES, static_cast<GLint>(first_vertex), static_cast<GLsizei>(vertex_count));
+                auto& g = g_state.gl;
+                const bool writeSdrCopy = g_state.sdrReadFbo != 0;
+                g.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_state.hdrSceneFbo);
+                if (writeSdrCopy)
+                {
+                    const GLenum both[2] = { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1 };
+                    g_state.glDrawBuffers(2, both);
+                }
+                g.glDrawArrays(GL_TRIANGLES, static_cast<GLint>(first_vertex), static_cast<GLsizei>(vertex_count));
+                if (writeSdrCopy)
+                {
+                    const GLenum sceneOnly = GL_COLOR_ATTACHMENT0;
+                    g_state.glDrawBuffers(1, &sceneOnly);
+                    g.glBindFramebuffer(GL_READ_FRAMEBUFFER, g_state.sdrReadFbo);
+                }
                 SwitchToUiOverlayFbo();
                 return true;
             }
         }
-        else if (g_state.uiOverlayActive && g_state.logicalBackbufferBound)
+        else if (g_state.virtualFboActiveThisFrame && g_state.uiOverlayActive && g_state.logicalBackbufferBound)
         {
             InternalCallGuard guard;
             g_state.gl.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_state.uiOverlayFbo);
@@ -851,8 +952,6 @@ namespace
         {
             g_state.userHdrEnabled = !g_state.userHdrEnabled;
             omwhdr::LogInfo("[ReShade] Hotkey Ctrl+Alt+H: True HDR %s", g_state.userHdrEnabled ? "ENABLED" : "DISABLED");
-            if (g_state.presenter.IsInitialized())
-                g_state.presenter.SetVisible(g_state.IsHdrEffectivelyEnabled());
         }
         g_state.prevToggleKey = hDown;
 
@@ -863,14 +962,13 @@ namespace
             if (g_state.hwnd)
                 g_state.displayHdrActive = omwhdr::HdrPresenter::IsDisplayHdrActive(g_state.hwnd);
             if (g_state.presenter.IsInitialized())
-            {
-                g_state.presenter.SetVisible(g_state.IsHdrEffectivelyEnabled());
                 g_state.presenter.Resize(g_state.width, g_state.height, g_state.gl, newCfg);
-            }
         }
         g_state.prevReloadKey = rDown;
 
         HWND hwnd = static_cast<HWND>(runtime->get_hwnd());
+        if (hwnd)
+            UpdateFullscreenGuard(hwnd);
         RECT rc{};
         if (!hwnd || !GetClientRect(hwnd, &rc))
             return;
@@ -884,7 +982,9 @@ namespace
         g_state.height = h;
         const omwhdr::Config cfg = omwhdr::GetConfig();
 
-        if (g_state.frameCounter == 0 || (g_state.frameCounter % 60) == 0)
+        // Once a second, and six times as often for a while after the full-screen guard has acted.
+        const uint64_t hdrPollInterval = (g_state.frameCounter < g_state.hdrFastPollUntilFrame) ? 10 : 60;
+        if (g_state.frameCounter == 0 || (g_state.frameCounter % hdrPollInterval) == 0)
         {
             bool nowHdr = omwhdr::HdrPresenter::IsDisplayHdrActive(hwnd);
             if (nowHdr != g_state.displayHdrActive || g_state.frameCounter == 0)
@@ -894,10 +994,13 @@ namespace
             }
         }
 
+        // A frame drawn into the virtual FBOs holds linear scRGB, so it goes to the presenter even when HDR was
+        // switched off during it; the switch takes effect with the next frame, which is drawn as SDR.
         const bool renderedToVirtual = g_state.virtualFboActiveThisFrame;
+        const bool sawTrueHdr = g_state.sawTrueHdrThisFrame;
         bool presentedHdr = false;
 
-        if (g_state.IsHdrEffectivelyEnabled() && renderedToVirtual && EnsureVirtualFbos(w, h))
+        if (renderedToVirtual && EnsureVirtualFbos(w, h))
         {
             if (!g_state.presenter.IsInitialized())
             {
@@ -909,7 +1012,7 @@ namespace
                 g_state.presenter.Resize(w, h, g_state.gl, cfg);
             }
 
-            if (g_state.IsHdrEffectivelyEnabled() && g_state.presenter.IsInitialized())
+            if (g_state.presenter.IsInitialized())
             {
                 g_state.presenter.SetVisible(true);
                 const bool useReshadeOverlay = g_state.reshadeOverlayOpen;
@@ -940,7 +1043,10 @@ namespace
                 g_state.presenter.SetVisible(false);
             if (renderedToVirtual && g_state.hdrSceneFbo && g_state.gl.glBlitFramebuffer)
             {
-                g_state.gl.glBindFramebuffer(GL_READ_FRAMEBUFFER, g_state.hdrSceneFbo);
+                // The presenter is unavailable: show the frame's SDR copy if true_hdr.omwfx wrote one, otherwise
+                // the scene buffer, which then holds a plain SDR frame.
+                const GLuint source = (sawTrueHdr && g_state.sdrReadFbo) ? g_state.sdrReadFbo : g_state.hdrSceneFbo;
+                g_state.gl.glBindFramebuffer(GL_READ_FRAMEBUFFER, source);
                 g_state.gl.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
                 g_state.gl.glBlitFramebuffer(0, 0, g_state.fboW, g_state.fboH, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
             }
@@ -950,7 +1056,7 @@ namespace
     }
 }
 
-BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID /*lpvReserved*/)
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpvReserved)
 {
     if (fdwReason == DLL_PROCESS_ATTACH)
     {
@@ -986,6 +1092,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID /*lpvReserved*/)
     }
     else if (fdwReason == DLL_PROCESS_DETACH)
     {
+        // Only when the add-on is being unloaded from a running game. At process exit the window dies anyway.
+        if (lpvReserved == nullptr)
+            omwhdr::fullscreen_guard::Shutdown();
         g_state.presenter.Shutdown(nullptr);
         reshade::unregister_addon(hModule);
     }

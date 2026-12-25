@@ -46,12 +46,14 @@ See [linux/LINUX_README.txt](linux/LINUX_README.txt) for manual launch commands 
   - **HDR Glow & Sharpening** (all off by default, none are part of the original look): **HDR Emissive Light Boost** (multiplies full-emissive surfaces such as lampposts by `EmissiveHdrBoost`), **HDR Light Glow (Bloom)**, and peak-normalized **HDR Adaptive Sharpening (RCAS)**
   - **Diagnostics:** Nit Heatmap
 - `Home`: Open/close the ReShade overlay.
-- `Ctrl + Alt + H`: Toggle HDR presentation on/off live.
+- `Ctrl + Alt + H`: Toggle HDR presentation on/off live. While it is off, `true_hdr` outputs SDR: paper white becomes SDR white and brighter highlights roll off.
 - `Ctrl + Alt + R`: Reload `openmw_hdr.ini` live.
 
 The UI is blended over the scene in display-encoded (gamma) space, the way OpenMW blends it in SDR, so translucent windows keep their SDR opacity.
 
-When Windows HDR is turned off (`Win + Alt + B`), the add-on automatically drops into native SDR passthrough.
+When Windows HDR is turned off (`Win + Alt + B`), the add-on stops presenting and `true_hdr` outputs the same SDR image. `F12` screenshots and save-game thumbnails are SDR in both modes.
+
+HDR works in OpenMW's Fullscreen, Windowed Fullscreen and Windowed modes. In the two full-screen modes the OpenGL driver would otherwise present the game window past the desktop compositor, which makes Windows switch the monitor to SDR; the add-on removes the `WS_POPUP` style bit from the window while HDR is on, which prevents that without changing its size, position or look, and puts it back when HDR is toggled off. `FullscreenHdrGuard = false` in `openmw_hdr.ini` disables this.
 
 ## Cross-Vendor Architecture
 

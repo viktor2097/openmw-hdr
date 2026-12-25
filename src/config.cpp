@@ -83,6 +83,9 @@ namespace omwhdr
                 << "[HDR]\n"
                 << "Enabled = true\n"
                 << "UpgradeSceneFBOs = true\n"
+                << "# Keep HDR working in Fullscreen and Windowed Fullscreen: stops the OpenGL driver from taking a\n"
+                << "# borderless full-screen window out of desktop composition, which switches the monitor to SDR\n"
+                << "FullscreenHdrGuard = true\n"
                 << "# scrgb (16-bit float) or hdr10 (10-bit PQ Rec.2020)\n"
                 << "OutputMode = scrgb\n"
                 << "# auto, wgl_interop, ext_memory, or pbo\n"
@@ -172,6 +175,7 @@ namespace omwhdr
 
             if (key == "enabled") cfg.enabled = ParseBool(val, cfg.enabled);
             else if (key == "upgradescenefbos") cfg.upgradeSceneFbos = ParseBool(val, cfg.upgradeSceneFbos);
+            else if (key == "fullscreenhdrguard") cfg.fullscreenHdrGuard = ParseBool(val, cfg.fullscreenHdrGuard);
             else if (key == "allowtearing") cfg.allowTearing = ParseBool(val, cfg.allowTearing);
             else if (key == "debuglog") cfg.debugLog = ParseBool(val, cfg.debugLog);
             else if (key == "uipaperwhitenits")

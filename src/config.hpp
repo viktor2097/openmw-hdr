@@ -23,6 +23,7 @@ namespace omwhdr
     {
         bool enabled = true;
         bool upgradeSceneFbos = true;
+        bool fullscreenHdrGuard = true;
         bool allowTearing = true;
         bool debugLog = false;
         float uiPaperWhiteNits = 200.0f;

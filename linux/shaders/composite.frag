@@ -35,6 +35,14 @@ vec3 encodeDisplay(vec3 v, bool gamma22)
     return sign(v) * enc;
 }
 
+// Replaces NaN with 0 and bounds everything else to +-10,000 nits, which also catches infinities. Finite colours
+// inside that range, including negative scRGB components, pass through unchanged.
+vec3 sanitizeScRgb(vec3 v)
+{
+    bvec3 isNan = greaterThan(floatBitsToUint(v) & uvec3(0x7FFFFFFFu), uvec3(0x7F800000u));
+    return mix(clamp(v, -125.0, 125.0), vec3(0.0), isNan);
+}
+
 vec3 rec709ToRec2020(vec3 c)
 {
     return vec3(
@@ -80,7 +88,7 @@ void main()
 
     if (pc.sceneIsLinearHdr != 0u)
     {
-        scene = rawScene.rgb;
+        scene = sanitizeScRgb(rawScene.rgb);
         // true_hdr.omwfx alpha: magnitude = UI brightness in nits, sign = decode (negative: piecewise sRGB).
         float uiNits = abs(rawScene.a);
         if (uiNits >= 10.0 && uiNits <= 2000.0)

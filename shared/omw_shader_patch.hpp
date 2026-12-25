@@ -8,7 +8,7 @@
 #include <string>
 #include <string_view>
 
-#define OMW_HDR_VERSION "1.6.0"
+#define OMW_HDR_VERSION "1.6.1"
 
 namespace omwhdr
 {
