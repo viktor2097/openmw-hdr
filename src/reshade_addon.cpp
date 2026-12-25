@@ -69,6 +69,7 @@ namespace
         uint64_t upgradedCount = 0;
         uint64_t patchedEmissiveCount = 0;
         uint64_t patchedNightSkyCount = 0;
+        uint64_t patchedPostCompatCount = 0;
 
         uint64_t currentPipeline = 0;
         bool emissiveBoostEnabled = false;
@@ -654,6 +655,19 @@ namespace
                     changed = true;
                     if (++g_state.patchedNightSkyCount <= 4)
                         omwhdr::LogInfo("[ReShade] Patched OpenMW night sky shader (StarHdrBoost=%.2fx)", starBoost);
+                }
+            }
+            if (!isVert)
+            {
+                const std::string_view current = changed ? std::string_view(patched) : src;
+                std::string withCompat;
+                const char* compatTag = nullptr;
+                if (omwhdr::PatchThirdPartyPostShaderSource(current, withCompat, &compatTag))
+                {
+                    patched = std::move(withCompat);
+                    changed = true;
+                    if (++g_state.patchedPostCompatCount <= 12)
+                        omwhdr::LogInfo("[ReShade] Patched third-party post shader for FP16 HDR (%s)", compatTag ? compatTag : "compat");
                 }
             }
             if (!changed)

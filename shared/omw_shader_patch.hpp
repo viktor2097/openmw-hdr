@@ -228,4 +228,98 @@ namespace omwhdr
         outPatched.append(src.substr(end));
         return true;
     }
+
+    // -------------------------------------------------------------------------
+    // Third-party post-process shader compatibility (FP16 HDR safety)
+    // Exact single-line fixes for popular packs authored for 8-bit SDR targets.
+    // Every replacement is SDR-neutral on [0, 1] and gated by a shader-unique
+    // marker so unrelated shaders are never touched.
+    // -------------------------------------------------------------------------
+    inline bool PatchThirdPartyPostShaderSource(
+        std::string_view src, std::string& outPatched, const char** outTag = nullptr)
+    {
+        struct Rule
+        {
+            const char* tag;
+            std::string_view marker;
+            std::string_view find;
+            std::string_view repl;
+        };
+
+        static constexpr Rule kRules[] = {
+            // Rafael's Shader Pack (v2.3) - HBAO: clamp MultiBounce albedo, Blitz fade, and AoIntensity > 1
+            { "Rafael HBAO", "visibilityMultiBounce",
+              "2.0404 * scene.rgb - float3(0.3324)",
+              "2.0404 * clamp(scene.rgb, float3(0.0), float3(1.0)) - float3(0.3324)" },
+            { "Rafael HBAO", "visibilityMultiBounce",
+              "-4.7951 * scene.rgb + float3(0.6417)",
+              "-4.7951 * clamp(scene.rgb, float3(0.0), float3(1.0)) + float3(0.6417)" },
+            { "Rafael HBAO", "visibilityMultiBounce",
+              "2.7552 * scene.rgb + float3(0.6903)",
+              "2.7552 * clamp(scene.rgb, float3(0.0), float3(1.0)) + float3(0.6903)" },
+            { "Rafael HBAO", "visibilityMultiBounce",
+              "float f = pow((1 - (min(1,max(0, lum - threshold + width))) / (2 * width)), sigma);",
+              "float f = pow(clamp(1.0 - max(0.0, lum - threshold + width) / (2.0 * width), 0.0, 1.0), sigma);" },
+            { "Rafael HBAO", "visibilityMultiBounce",
+              "result.rgb = scene.rgb * (float3(1.0f) - final * invfogcov);",
+              "result.rgb = scene.rgb * max(float3(0.0f), float3(1.0f) - final * invfogcov);" },
+
+            // Rafael's Shader Pack (v2.3) - godrays: remove [0, 1] upper clamp on scene colour
+            { "Rafael godrays", "sunrayocclude",
+              "col.rgb = clamp(ray.rgb * ray.a + col.rgb, 0.0, 1.0);",
+              "col.rgb = max(ray.rgb * ray.a + col.rgb, vec3(0.0));" },
+
+            // Rafael's Shader Pack (v2.3) - SMAA: guard pow() against negative inputs and FP16 Inf overflow
+            { "Rafael SMAA", "SMAA_MAX_SEARCH_STEPS",
+              "return pow(c, float4(2.2f));",
+              "return pow(clamp(c, float4(0.0f), float4(150.0f)), float4(2.2f));" },
+            { "Rafael SMAA", "SMAA_MAX_SEARCH_STEPS",
+              "return pow(c, float4(0.45454545454545f));",
+              "return pow(max(c, float4(0.0f)), float4(0.45454545454545f));" },
+
+            // Rafael's Shader Pack (v2.3) - VAIO: guard twilight sky fade and signed dither against negatives
+            { "Rafael VAIO", "SkyAdjustmentEnabled",
+              "outputColor.rgb = lerp(outputColor.rgb, skyColor, skyColFade * (1.0f - length(outputColor.rgb)));",
+              "outputColor.rgb = lerp(outputColor.rgb, skyColor, skyColFade * max(0.0f, 1.0f - length(outputColor.rgb)));" },
+            { "Rafael VAIO", "SkyAdjustmentEnabled",
+              "outputColor.rgb += lightsColor + noise;",
+              "outputColor.rgb = max(outputColor.rgb + lightsColor + noise, float3(0.0f));" },
+
+            // Rafael's Shader Pack (v2.3) - DIVE: unclamp underwater HDR and guard sqrt/dither against negatives
+            { "Rafael DIVE", "PhytoplanktonEnabled",
+              "sqrt(dot(c.rgb, float3(0.2126f, 0.7152f, 0.0722f)) * sqrt(causticDepth)) * causticsRGB * clamp(sunFade * 0.8f + 0.2f, 0.0f, 1.0f);",
+              "sqrt(max(0.0f, dot(c.rgb, float3(0.2126f, 0.7152f, 0.0722f))) * sqrt(causticDepth)) * causticsRGB * clamp(sunFade * 0.8f + 0.2f, 0.0f, 1.0f);" },
+            { "Rafael DIVE", "PhytoplanktonEnabled",
+              "c.rgb = saturate(mix(waterColor, c.rgb, exp(-sigma * d)));",
+              "c.rgb = max(mix(waterColor, c.rgb, exp(-sigma * d)), float3(0.0f));" },
+            { "Rafael DIVE", "PhytoplanktonEnabled",
+              "c.rgb = saturate(c.rgb + float3(0.01, 0.04, 0.0) * 0.5f * phytoplankton * sunFade);",
+              "c.rgb = max(c.rgb + float3(0.01, 0.04, 0.0) * 0.5f * phytoplankton * sunFade, float3(0.0f));" },
+            { "Rafael DIVE", "PhytoplanktonEnabled",
+              "omw_FragColor = float4(c.rgb + noise, c.a);",
+              "omw_FragColor = float4(max(c.rgb + noise, float3(0.0f)), c.a);" },
+        };
+
+        bool modified = false;
+        const char* matchedTag = nullptr;
+        for (const Rule& r : kRules)
+        {
+            const std::string_view cur = modified ? std::string_view(outPatched) : src;
+            if (cur.find(r.marker) == std::string_view::npos)
+                continue;
+            const size_t pos = cur.find(r.find);
+            if (pos == std::string_view::npos)
+                continue;
+            if (!modified)
+            {
+                outPatched.assign(src);
+                modified = true;
+            }
+            outPatched.replace(pos, r.find.size(), r.repl);
+            matchedTag = r.tag;
+        }
+        if (modified && outTag)
+            *outTag = matchedTag;
+        return modified;
+    }
 }

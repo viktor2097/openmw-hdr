@@ -213,6 +213,7 @@ namespace
         uint64_t upgradedCount = 0;
         uint64_t patchedEmissiveCount = 0;
         uint64_t patchedNightSkyCount = 0;
+        uint64_t patchedPostCompatCount = 0;
 
         std::unordered_set<GLuint> trueHdrShaders;
         std::unordered_map<GLuint, omwhdr::TrueHdrStatics> trueHdrShaderStatics;
@@ -1430,6 +1431,18 @@ extern "C"
                     changed = true;
                     if (++S().patchedNightSkyCount <= 4)
                         omwhdr::LogInfo("[Linux] Patched OpenMW night sky shader (StarHdrBoost=%.2fx)", starBoost);
+                }
+            }
+            {
+                const std::string_view current = changed ? std::string_view(patched) : std::string_view(combined);
+                std::string withCompat;
+                const char* compatTag = nullptr;
+                if (omwhdr::PatchThirdPartyPostShaderSource(current, withCompat, &compatTag))
+                {
+                    patched = std::move(withCompat);
+                    changed = true;
+                    if (++S().patchedPostCompatCount <= 12)
+                        omwhdr::LogInfo("[Linux] Patched third-party post shader for FP16 HDR (%s)", compatTag ? compatTag : "compat");
                 }
             }
             if (changed)
