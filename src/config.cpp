@@ -87,9 +87,11 @@ namespace omwhdr
                 << "OutputMode = scrgb\n"
                 << "# auto, wgl_interop, ext_memory, or pbo\n"
                 << "TransferMode = auto\n"
+                << "# UI brightness in nits (40-600) when true_hdr is not running; F2 -> UI / HUD Brightness overrides it\n"
                 << "UiPaperWhiteNits = 200.0\n"
+                << "# Brightness in nits (80-500) of menus and loading screens when true_hdr is not running\n"
                 << "FallbackSdrPaperWhiteNits = 200.0\n"
-                << "# 1.0 = vanilla emissive cap, 1.5-1.75 = HDR boost for full-emissive light panes (lampposts, windows)\n"
+                << "# Multiplier (1.0-3.0) for full-emissive surfaces when HDR Emissive Light Boost is on in F2; 1.0 disables it\n"
                 << "EmissiveHdrBoost = 1.5\n"
                 << "AllowTearing = true\n"
                 << "DebugLog = false\n";
@@ -174,11 +176,11 @@ namespace omwhdr
             else if (key == "debuglog") cfg.debugLog = ParseBool(val, cfg.debugLog);
             else if (key == "uipaperwhitenits")
             {
-                try { cfg.uiPaperWhiteNits = std::clamp(std::stof(val), 40.0f, 1000.0f); } catch (...) {}
+                try { cfg.uiPaperWhiteNits = std::clamp(std::stof(val), 40.0f, 600.0f); } catch (...) {}
             }
             else if (key == "fallbacksdrpaperwhitenits")
             {
-                try { cfg.fallbackSdrPaperWhiteNits = std::clamp(std::stof(val), 40.0f, 1000.0f); } catch (...) {}
+                try { cfg.fallbackSdrPaperWhiteNits = std::clamp(std::stof(val), 80.0f, 500.0f); } catch (...) {}
             }
             else if (key == "emissivehdrboost")
             {

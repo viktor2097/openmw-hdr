@@ -100,10 +100,13 @@ namespace omwhdr
                 << "OutputMode = auto\n"
                 << "# auto, ext_memory, or pbo\n"
                 << "TransferMode = auto\n"
+                << "# UI brightness in nits (40-600) when true_hdr is not running; F2 -> UI / HUD Brightness overrides it\n"
                 << "UiPaperWhiteNits = 200.0\n"
+                << "# Brightness in nits (80-500) of menus and loading screens when true_hdr is not running\n"
                 << "FallbackSdrPaperWhiteNits = 200.0\n"
+                << "# HDR10 metadata peak in nits (200-4000); set to the same value as F2 -> Peak Brightness\n"
                 << "HdrMaxLuminanceNits = 1000.0\n"
-                << "# Boost for full-emissive light surfaces when enabled in F2 (1.5 = recommended)\n"
+                << "# Multiplier (1.0-3.0) for full-emissive surfaces when HDR Emissive Light Boost is on in F2; 1.0 disables it\n"
                 << "EmissiveHdrBoost = 1.5\n"
                 << "AllowTearing = false\n"
                 << "AllowSoftwareVulkan = false\n"
@@ -221,15 +224,15 @@ namespace omwhdr
             else if (key == "debuglog") cfg.debugLog = ParseBool(val, cfg.debugLog);
             else if (key == "uipaperwhitenits")
             {
-                try { cfg.uiPaperWhiteNits = std::clamp(std::stof(val), 40.0f, 1000.0f); } catch (...) {}
+                try { cfg.uiPaperWhiteNits = std::clamp(std::stof(val), 40.0f, 600.0f); } catch (...) {}
             }
             else if (key == "fallbacksdrpaperwhitenits")
             {
-                try { cfg.fallbackSdrPaperWhiteNits = std::clamp(std::stof(val), 40.0f, 1000.0f); } catch (...) {}
+                try { cfg.fallbackSdrPaperWhiteNits = std::clamp(std::stof(val), 80.0f, 500.0f); } catch (...) {}
             }
             else if (key == "hdrmaxluminancenits")
             {
-                try { cfg.hdrMaxLuminanceNits = std::clamp(std::stof(val), 200.0f, 10000.0f); } catch (...) {}
+                try { cfg.hdrMaxLuminanceNits = std::clamp(std::stof(val), 200.0f, 4000.0f); } catch (...) {}
             }
             else if (key == "emissivehdrboost")
             {

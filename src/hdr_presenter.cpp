@@ -16,9 +16,9 @@ namespace omwhdr
     {
         struct alignas(16) CompositeConstants
         {
-            float uiPaperWhiteScale;       // uiPaperWhiteNits / 80.0
+            float uiPaperWhiteScale;       // uiPaperWhiteNits / 80.0 (used when true_hdr.omwfx is not running)
             float fallbackSdrScale;        // fallbackSdrPaperWhiteNits / 80.0
-            uint32_t sceneIsLinearHdr;     // 1 if true_hdr.omwfx wrote linear scRGB, 0 if SDR sRGB
+            uint32_t sceneIsLinearHdr;     // 1 if true_hdr.omwfx wrote linear scRGB, 0 if the frame is plain SDR
             uint32_t hasUiOverlay;         // 1 if UI overlay FBO has draws to composite
             uint32_t outputMode;           // 0 = scRGB FP16, 1 = HDR10 PQ Rec.2020
             uint32_t uiColorKeyBlack;      // 1 when compositing ReShade's overlay from RGB-only FBO 0
@@ -57,10 +57,24 @@ VSOut VSMain(uint vid : SV_VertexID)
     return o;
 }
 
-float3 SrgbToLinear(float3 c)
+// Display transfer shared by the scene and the UI: pure gamma 2.2 or piecewise sRGB. Sign-preserving and
+// continued past 1.0, so an HDR scene survives the round trip through display-encoded space.
+float3 DecodeDisplay(float3 v, bool gamma22)
 {
-    // Pure Gamma 2.2 decode matching standard Gamma 2.2 displays
-    return pow(max(c, 0.0), 2.2);
+    float3 a = abs(v);
+    float3 lin = gamma22
+        ? pow(a, 2.2)
+        : lerp(a / 12.92, pow((a + 0.055) / 1.055, 2.4), step(0.04045, a));
+    return sign(v) * lin;
+}
+
+float3 EncodeDisplay(float3 v, bool gamma22)
+{
+    float3 a = abs(v);
+    float3 enc = gamma22
+        ? pow(a, 1.0 / 2.2)
+        : lerp(a * 12.92, 1.055 * pow(a, 1.0 / 2.4) - 0.055, step(0.0031308, a));
+    return sign(v) * enc;
 }
 
 float3 Rec709ToRec2020(float3 c)
@@ -89,54 +103,56 @@ float3 LinearToPQ(float3 nitsNormalized)
 float4 PSMain(VSOut inp) : SV_Target0
 {
     float4 rawScene = gSceneTex.SampleLevel(gSampler, inp.uv, 0);
-    float3 scRgb;
 
+    // Scene and UI in linear Rec.709 scRGB (1.0 = 80 nits).
+    float3 scRgb;
     float uiScale = cUiPaperWhiteScale;
+    bool gamma22 = true;
+
     if (cSceneIsLinearHdr != 0)
     {
-        // Already linear Rec.709 scRGB (1.0 = 80 nits) from true_hdr.omwfx
+        // The floor only bounds far-out-of-gamut values (and NaN) that a user's ReShade effect may write.
         scRgb = max(rawScene.rgb, -0.5);
-        // Live UI Brightness (nits) packed into FP16 alpha by true_hdr.omwfx (F2 slider)
-        if (rawScene.a >= 10.0 && rawScene.a <= 2000.0)
-            uiScale = rawScene.a / 80.0;
+        // true_hdr.omwfx alpha: magnitude = UI brightness in nits, sign = decode (negative: piecewise sRGB).
+        float uiNits = abs(rawScene.a);
+        if (uiNits >= 10.0 && uiNits <= 2000.0)
+        {
+            uiScale = uiNits / 80.0;
+            gamma22 = rawScene.a > 0.0;
+        }
     }
     else
     {
-        // Menu / loading screen / non-postprocessed view in standard sRGB
-        scRgb = SrgbToLinear(saturate(rawScene.rgb)) * cFallbackSdrScale;
+        // true_hdr.omwfx is not running (menus, loading screens): the frame is plain SDR.
+        scRgb = DecodeDisplay(saturate(rawScene.rgb), gamma22) * cFallbackSdrScale;
     }
 
     if (cHasUiOverlay != 0)
     {
+        // The overlay holds the UI as it was blended in SDR: premultiplied, display-encoded.
         float4 ui = gUiTex.SampleLevel(gSampler, inp.uv, 0);
         if (cUiColorKeyBlack != 0)
         {
+            // ReShade's overlay comes from RGB-only FBO 0: derive coverage from brightness.
             float m = max(ui.r, max(ui.g, ui.b));
-            if (m > 0.002)
-            {
-                float a = smoothstep(0.002, 0.012, m);
-                float3 uiLinear = SrgbToLinear(saturate(ui.rgb)) * uiScale;
-                scRgb = lerp(scRgb, uiLinear, a);
-            }
+            float a = smoothstep(0.002, 0.012, m);
+            ui = float4(saturate(ui.rgb) * a, a);
         }
-        else
+
+        if (ui.a > 0.0 || any(ui.rgb > 0.0))
         {
-            float a = saturate(ui.a);
-            if (a > 1e-4 || any(ui.rgb > 1e-4))
-            {
-                float3 baseSrgb = (a > 1e-4) ? saturate(ui.rgb / a) : float3(0.0, 0.0, 0.0);
-                float3 additiveSrgb = max(ui.rgb - baseSrgb * a, 0.0);
-                float3 uiLinear = SrgbToLinear(baseSrgb) * uiScale;
-                float3 addLinear = SrgbToLinear(additiveSrgb) * uiScale;
-                scRgb = scRgb * (1.0 - a) + uiLinear * a + addLinear;
-            }
+            // Blend over the scene in the same encoded space, with UI white as 1.0, so translucent panels
+            // cover what they do in SDR.
+            float3 sceneEncoded = EncodeDisplay(scRgb / uiScale, gamma22);
+            float3 blended = ui.rgb + sceneEncoded * (1.0 - saturate(ui.a));
+            scRgb = DecodeDisplay(blended, gamma22) * uiScale;
         }
     }
 
     if (cOutputMode == 1)
     {
         // Convert linear Rec.709 scRGB (1.0 = 80 nits) -> linear Rec.2020 (1.0 = 10,000 nits) -> ST.2084 PQ
-        float3 rec2020 = max(Rec709ToRec2020(max(scRgb, 0.0)), 0.0);
+        float3 rec2020 = max(Rec709ToRec2020(scRgb), 0.0);
         float3 pq = LinearToPQ(rec2020 * (80.0 / 10000.0));
         return float4(pq, 1.0);
     }

@@ -4,6 +4,7 @@
 
 #include "linux_config.hpp"
 #include "vk_presenter.hpp"
+#include "omw_shader_patch.hpp"
 
 #include <GL/gl.h>
 
@@ -93,14 +94,6 @@ namespace
     constexpr Uint8 kSdlWindowEventResized = 5u;
     constexpr Uint8 kSdlWindowEventSizeChanged = 6u;
     constexpr Uint8 kSdlWindowEventClose = 14u;
-
-    constexpr std::string_view kTrueHdrMarker = "OPENMW_TRUE_HDR_OUTPUT_PASS";
-    // OpenMW 0.49-0.51 emissive shader pattern
-    constexpr std::string_view kEmissiveDeclLegacy = "uniform float emissiveMult;";
-    constexpr std::string_view kEmissiveTargetLegacy = "getEmissionColor().xyz * emissiveMult";
-    // OpenMW 0.52+ Material-struct emissive shader patterns
-    constexpr std::string_view kEmissiveTargetFrag052 = "getEmissionColor(material, passColor).xyz * material.emissiveMult";
-    constexpr std::string_view kEmissiveTargetVert052 = "emissionColor * material.emissiveMult";
 
     struct RealFuncs
     {
@@ -214,13 +207,15 @@ namespace
         bool uiOverlayActive = false;
         bool hasUiDrawsThisFrame = false;
         bool emissiveBoostEnabled = false;
+        // uPaperWhiteNits of the active true_hdr.omwfx, for the SDR fallback paths (shader default until parsed).
+        float scenePaperWhiteNits = 203.0f;
         uint64_t upgradedCount = 0;
         uint64_t patchedEmissiveCount = 0;
 
         std::unordered_set<GLuint> trueHdrShaders;
-        std::unordered_map<GLuint, bool> trueHdrShaderStaticEmissive;
+        std::unordered_map<GLuint, omwhdr::TrueHdrStatics> trueHdrShaderStatics;
         std::unordered_set<GLuint> trueHdrPrograms;
-        std::unordered_map<GLuint, bool> trueHdrProgramStaticEmissive;
+        std::unordered_map<GLuint, omwhdr::TrueHdrStatics> trueHdrProgramStatics;
         std::unordered_map<GLuint, GLint> trueHdrEmissiveToggleLoc;
         std::unordered_map<GLuint, GLint> emissiveBoostUniformLoc;
 
@@ -335,7 +330,7 @@ namespace
                     omwhdr::LogInfo("[Linux] Auto-selected SDL_VIDEODRIVER=wayland for native Wayland HDR.");
                 }
             }
-            omwhdr::LogInfo("OpenMW True HDR Linux LD_PRELOAD loaded (v1.5.0 SDL2, Enabled=%d, EmissiveBoost=%.2fx)",
+            omwhdr::LogInfo("OpenMW True HDR Linux LD_PRELOAD loaded (v" OMW_HDR_VERSION ", Enabled=%d, EmissiveBoost=%.2fx)",
                 cfg.enabled ? 1 : 0, cfg.emissiveHdrBoost);
         }
     }
@@ -693,115 +688,18 @@ namespace
         return (it != S().visToHidden.end()) ? it->second : nullptr;
     }
 
-    inline float SrgbToLin(float s)
-    {
-        s = std::clamp(s, 0.0f, 1.0f);
-        return (s <= 0.04045f) ? (s / 12.92f) : std::pow((s + 0.055f) / 1.055f, 2.4f);
-    }
-
-    inline float LinToSrgb(float l)
+    // SDR display encode for the screenshot path, matching composite.frag.
+    inline float EncodeSdr(float l, bool gamma22)
     {
         l = std::clamp(l, 0.0f, 1.0f);
+        if (gamma22)
+            return std::pow(l, 1.0f / 2.2f);
         return (l <= 0.0031308f) ? (l * 12.92f) : (1.055f * std::pow(l, 1.0f / 2.4f) - 0.055f);
     }
 
     inline uint8_t FloatToU8(float v)
     {
         return static_cast<uint8_t>(std::clamp(v * 255.0f + 0.5f, 0.0f, 255.0f));
-    }
-
-    bool ParseStaticTrueHdrEmissiveBoost(std::string_view src, bool& outVal)
-    {
-        // OpenMW compiles non-dynamic .omwfx uniforms as "const bool uHdrEmissiveBoost=true;" or "=false;"
-        constexpr std::string_view kPrefix = "const bool uHdrEmissiveBoost";
-        const size_t pos = src.find(kPrefix);
-        if (pos == std::string_view::npos)
-            return false;
-        size_t eq = src.find('=', pos + kPrefix.size());
-        if (eq == std::string_view::npos || eq - pos > 48)
-            return false;
-        ++eq;
-        while (eq < src.size() && (src[eq] == ' ' || src[eq] == '\t'))
-            ++eq;
-        auto isBoundary = [&](size_t end) {
-            if (end >= src.size()) return true;
-            const char c = src[end];
-            return c == ';' || c == ' ' || c == '\t' || c == '\r' || c == '\n';
-        };
-        if (src.substr(eq, 4) == "true" && isBoundary(eq + 4))
-        {
-            outVal = true;
-            return true;
-        }
-        if (src.substr(eq, 5) == "false" && isBoundary(eq + 5))
-        {
-            outVal = false;
-            return true;
-        }
-        return false;
-    }
-
-    bool PatchEmissiveShaderSource(std::string_view combined, std::string& outPatched)
-    {
-        if (combined.find("omwHdrEmissiveBoost") != std::string_view::npos)
-            return false;
-
-        // Case 1: OpenMW 0.49 - 0.51 (legacy uniform float emissiveMult)
-        {
-            const size_t declPos = combined.find(kEmissiveDeclLegacy);
-            const size_t targetPos = combined.find(kEmissiveTargetLegacy);
-            if (declPos != std::string_view::npos && targetPos != std::string_view::npos && declPos < targetPos)
-            {
-                constexpr std::string_view kDeclRepl = "uniform float emissiveMult;\nuniform float omwHdrEmissiveBoost;";
-                constexpr std::string_view kTargetRepl =
-                    "(getEmissionColor().xyz * emissiveMult * mix(1.0, max(omwHdrEmissiveBoost, 1.0), step(0.85, max(getEmissionColor().r, max(getEmissionColor().g, getEmissionColor().b)))))";
-                outPatched.clear();
-                outPatched.reserve(combined.size() + 220);
-                outPatched.append(combined.substr(0, declPos));
-                outPatched.append(kDeclRepl);
-                outPatched.append(combined.substr(declPos + kEmissiveDeclLegacy.size(), targetPos - (declPos + kEmissiveDeclLegacy.size())));
-                outPatched.append(kTargetRepl);
-                outPatched.append(combined.substr(targetPos + kEmissiveTargetLegacy.size()));
-                return true;
-            }
-        }
-
-        // Case 2: OpenMW 0.52+ (Material struct: objects.frag, bs/default.frag, objects.vert)
-        const bool hasFrag052 = combined.find(kEmissiveTargetFrag052) != std::string_view::npos;
-        const bool hasVert052 = combined.find(kEmissiveTargetVert052) != std::string_view::npos;
-        if (!hasFrag052 && !hasVert052)
-            return false;
-
-        const size_t mainPos = combined.find("void main(");
-        if (mainPos == std::string_view::npos)
-            return false;
-
-        outPatched.clear();
-        outPatched.reserve(combined.size() + 512);
-        outPatched.append(combined.substr(0, mainPos));
-        outPatched.append("uniform float omwHdrEmissiveBoost;\n");
-
-        const std::string_view target = hasFrag052 ? kEmissiveTargetFrag052 : kEmissiveTargetVert052;
-        const std::string_view repl = hasFrag052
-            ? std::string_view("(getEmissionColor(material, passColor).xyz * material.emissiveMult * mix(1.0, max(omwHdrEmissiveBoost, 1.0), step(0.85, max(getEmissionColor(material, passColor).r, max(getEmissionColor(material, passColor).g, getEmissionColor(material, passColor).b)))))")
-            : std::string_view("(emissionColor * material.emissiveMult * mix(1.0, max(omwHdrEmissiveBoost, 1.0), step(0.85, max(emissionColor.r, max(emissionColor.g, emissionColor.b)))))");
-
-        size_t cursor = mainPos;
-        bool replacedAny = false;
-        while (true)
-        {
-            const size_t hit = combined.find(target, cursor);
-            if (hit == std::string_view::npos)
-                break;
-            outPatched.append(combined.substr(cursor, hit - cursor));
-            outPatched.append(repl);
-            cursor = hit + target.size();
-            replacedAny = true;
-        }
-        if (!replacedAny)
-            return false;
-        outPatched.append(combined.substr(cursor));
-        return true;
     }
 
     __attribute__((constructor)) void OnLoad()
@@ -1131,7 +1029,7 @@ extern "C"
             {
                 if (!S().presenter.Present(
                         S().real.interop, S().hdrSceneFbo, S().uiOverlayFbo,
-                        S().sawTrueHdrThisFrame, S().hasUiDrawsThisFrame, cfg))
+                        S().sawTrueHdrThisFrame, S().hasUiDrawsThisFrame, S().scenePaperWhiteNits, cfg))
                 {
                     if (curW >= 64 && curH >= 64 && S().consecutiveResizeFailures < 5)
                     {
@@ -1424,7 +1322,9 @@ extern "C"
                 const size_t rowStride = ((rawRowBytes + align - 1) / align) * align;
                 auto* dstBase = static_cast<uint8_t*>(pixels);
 
-                const float invPaper = 80.0f / 203.0f;
+                // Same result as composite.frag's SDR output: paper white maps to SDR white, highlights above it
+                // roll off, and the UI is blended over the display-encoded scene as OpenMW does in SDR.
+                const float invPaper = 80.0f / S().scenePaperWhiteNits;
                 for (int row = 0; row < height; ++row)
                 {
                     uint8_t* dstRow = dstBase + static_cast<size_t>(row + packSkipRows) * rowStride +
@@ -1432,7 +1332,7 @@ extern "C"
                     for (int col = 0; col < width; ++col)
                     {
                         const size_t idx = (static_cast<size_t>(row) * width + col) * 4;
-                        float r = 0.0f, g = 0.0f, b = 0.0f;
+                        float r = 0.0f, g = 0.0f, b = 0.0f; // display-encoded
                         if (S().sawTrueHdrThisFrame)
                         {
                             r = std::max(0.0f, sceneF[idx + 0]) * invPaper;
@@ -1447,38 +1347,33 @@ extern "C"
                                 const float sc = comp / peak;
                                 r *= sc; g *= sc; b *= sc;
                             }
+                            // true_hdr.omwfx alpha: magnitude = UI nits, negative = piecewise sRGB decode.
+                            const float sceneA = sceneF[idx + 3];
+                            const bool gamma22 = !(sceneA <= -10.0f && sceneA >= -2000.0f);
+                            r = EncodeSdr(r, gamma22);
+                            g = EncodeSdr(g, gamma22);
+                            b = EncodeSdr(b, gamma22);
                         }
                         else
                         {
-                            r = SrgbToLin(sceneU8[idx + 0] / 255.0f);
-                            g = SrgbToLin(sceneU8[idx + 1] / 255.0f);
-                            b = SrgbToLin(sceneU8[idx + 2] / 255.0f);
+                            r = sceneU8[idx + 0] / 255.0f;
+                            g = sceneU8[idx + 1] / 255.0f;
+                            b = sceneU8[idx + 2] / 255.0f;
                         }
 
                         if (blendUi)
                         {
-                            const float a = uiU8[idx + 3] / 255.0f;
-                            if (a > 0.001f)
-                            {
-                                const float ur = SrgbToLin(std::clamp((uiU8[idx + 0] / 255.0f) / a, 0.0f, 1.0f));
-                                const float ug = SrgbToLin(std::clamp((uiU8[idx + 1] / 255.0f) / a, 0.0f, 1.0f));
-                                const float ub = SrgbToLin(std::clamp((uiU8[idx + 2] / 255.0f) / a, 0.0f, 1.0f));
-                                r = r * (1.0f - a) + ur * a;
-                                g = g * (1.0f - a) + ug * a;
-                                b = b * (1.0f - a) + ub * a;
-                            }
-                            else if (uiU8[idx + 0] || uiU8[idx + 1] || uiU8[idx + 2])
-                            {
-                                r += SrgbToLin(uiU8[idx + 0] / 255.0f);
-                                g += SrgbToLin(uiU8[idx + 1] / 255.0f);
-                                b += SrgbToLin(uiU8[idx + 2] / 255.0f);
-                            }
+                            // Premultiplied UI over the scene.
+                            const float keep = 1.0f - uiU8[idx + 3] / 255.0f;
+                            r = uiU8[idx + 0] / 255.0f + r * keep;
+                            g = uiU8[idx + 1] / 255.0f + g * keep;
+                            b = uiU8[idx + 2] / 255.0f + b * keep;
                         }
 
                         uint8_t* dst = dstRow + static_cast<size_t>(col) * comps;
-                        dst[0] = FloatToU8(LinToSrgb(r));
-                        dst[1] = FloatToU8(LinToSrgb(g));
-                        dst[2] = FloatToU8(LinToSrgb(b));
+                        dst[0] = FloatToU8(r);
+                        dst[1] = FloatToU8(g);
+                        dst[2] = FloatToU8(b);
                         if (comps == 4)
                             dst[3] = 255;
                     }
@@ -1505,21 +1400,17 @@ extern "C"
                 else combined.append(string[i]);
             }
 
-            if (combined.find(kTrueHdrMarker) != std::string::npos)
+            if (combined.find(omwhdr::kTrueHdrMarker) != std::string::npos)
             {
                 S().trueHdrShaders.insert(shader);
-                bool staticBoost = false;
-                if (ParseStaticTrueHdrEmissiveBoost(combined, staticBoost))
-                    S().trueHdrShaderStaticEmissive[shader] = staticBoost;
-                else
-                    S().trueHdrShaderStaticEmissive.erase(shader);
+                S().trueHdrShaderStatics[shader] = omwhdr::ParseTrueHdrStatics(combined);
             }
 
             const float boost = cfg.emissiveHdrBoost;
             if (boost > 1.001f)
             {
                 std::string patched;
-                if (PatchEmissiveShaderSource(combined, patched))
+                if (omwhdr::PatchEmissiveShaderSource(combined, patched))
                 {
                     if (++S().patchedEmissiveCount <= 6)
                         omwhdr::LogInfo("[Linux] Patched OpenMW emissive shader (live F2 toggle, boost=%.2fx)", boost);
@@ -1541,11 +1432,7 @@ extern "C"
         if (S().isOpenMw && S().trueHdrShaders.count(shader) > 0)
         {
             S().trueHdrPrograms.insert(program);
-            auto stIt = S().trueHdrShaderStaticEmissive.find(shader);
-            if (stIt != S().trueHdrShaderStaticEmissive.end())
-                S().trueHdrProgramStaticEmissive[program] = stIt->second;
-            else
-                S().trueHdrProgramStaticEmissive.erase(program);
+            S().trueHdrProgramStatics[program] = S().trueHdrShaderStatics[shader];
         }
         S().real.glAttachShader(program, shader);
     }
@@ -1572,9 +1459,9 @@ extern "C"
                 else
                     S().trueHdrEmissiveToggleLoc.erase(program);
 
-                auto stIt = S().trueHdrProgramStaticEmissive.find(program);
-                if (stIt != S().trueHdrProgramStaticEmissive.end())
-                    S().emissiveBoostEnabled = stIt->second;
+                auto stIt = S().trueHdrProgramStatics.find(program);
+                if (stIt != S().trueHdrProgramStatics.end() && stIt->second.emissiveBoost)
+                    S().emissiveBoostEnabled = *stIt->second.emissiveBoost;
             }
         }
     }
@@ -1605,7 +1492,7 @@ extern "C"
         if (S().isOpenMw)
         {
             S().trueHdrPrograms.erase(program);
-            S().trueHdrProgramStaticEmissive.erase(program);
+            S().trueHdrProgramStatics.erase(program);
             S().trueHdrEmissiveToggleLoc.erase(program);
             S().emissiveBoostUniformLoc.erase(program);
             if (S().currentProgram == program) S().currentProgram = 0;
@@ -1621,7 +1508,7 @@ extern "C"
         if (S().isOpenMw)
         {
             S().trueHdrShaders.erase(shader);
-            S().trueHdrShaderStaticEmissive.erase(shader);
+            S().trueHdrShaderStatics.erase(shader);
         }
         S().real.glDeleteShader(shader);
     }
@@ -1635,6 +1522,9 @@ extern "C"
         {
             if (!S().uiOverlayActive && S().currentProgram != 0 && S().trueHdrPrograms.count(S().currentProgram) > 0)
             {
+                const auto stIt = S().trueHdrProgramStatics.find(S().currentProgram);
+                const omwhdr::TrueHdrStatics statics =
+                    (stIt != S().trueHdrProgramStatics.end()) ? stIt->second : omwhdr::TrueHdrStatics{};
                 auto it = S().trueHdrEmissiveToggleLoc.find(S().currentProgram);
                 if (it != S().trueHdrEmissiveToggleLoc.end() && S().real.glGetUniformiv)
                 {
@@ -1642,12 +1532,12 @@ extern "C"
                     S().real.glGetUniformiv(S().currentProgram, it->second, &tv);
                     S().emissiveBoostEnabled = (tv != 0);
                 }
-                else
+                else if (statics.emissiveBoost)
                 {
-                    auto stIt = S().trueHdrProgramStaticEmissive.find(S().currentProgram);
-                    if (stIt != S().trueHdrProgramStaticEmissive.end())
-                        S().emissiveBoostEnabled = stIt->second;
+                    S().emissiveBoostEnabled = *statics.emissiveBoost;
                 }
+                if (statics.paperWhiteNits)
+                    S().scenePaperWhiteNits = *statics.paperWhiteNits;
                 S().sawTrueHdrThisFrame = true;
                 if (S().logicalDrawFbo == 0)
                 {

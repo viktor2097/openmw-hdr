@@ -13,7 +13,7 @@ glslangValidator -V --vn kCompositeFragSpv "$LINUX_DIR/shaders/composite.frag" -
 
 g++ -std=c++20 -O2 -fPIC -shared -Wall -Wextra -Werror \
     -fvisibility=hidden -fvisibility-inlines-hidden -static-libstdc++ -static-libgcc \
-    -I"$LINUX_DIR/src" \
+    -I"$LINUX_DIR/src" -I"$ROOT/shared" \
     "$LINUX_DIR/src/linux_config.cpp" \
     "$LINUX_DIR/src/vk_presenter.cpp" \
     "$LINUX_DIR/src/gl_preload.cpp" \

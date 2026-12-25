@@ -111,6 +111,7 @@ namespace omwhdr
             GLuint uiFbo,
             bool sceneIsLinearHdr,
             bool hasUiOverlay,
+            float scenePaperWhiteNits,
             const Config& cfg);
 
         bool IsInitialized() const { return mInitialized; }

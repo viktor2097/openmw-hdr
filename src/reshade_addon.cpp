@@ -19,6 +19,7 @@
 
 #include "config.hpp"
 #include "hdr_presenter.hpp"
+#include "omw_shader_patch.hpp"
 
 #ifndef GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME
 #define GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME 0x8CD1
@@ -30,11 +31,10 @@ HMODULE g_selfModule = nullptr;
 
 extern "C" __declspec(dllexport) const char* NAME = "OpenMW True HDR";
 extern "C" __declspec(dllexport) const char* DESCRIPTION =
-    "Native scRGB/HDR10 presentation and RGBA16F framebuffer upgrades for OpenMW 0.51.0.";
+    "Native scRGB/HDR10 presentation and RGBA16F framebuffer upgrades for OpenMW 0.49 - 0.52.";
 
 namespace
 {
-    constexpr const char* kTrueHdrMarker = "OPENMW_TRUE_HDR_OUTPUT_PASS";
 
     struct AddonState
     {
@@ -529,104 +529,6 @@ namespace
         return true;
     }
 
-    bool ParseStaticTrueHdrEmissiveBoost(std::string_view src, bool& outVal)
-    {
-        constexpr std::string_view kPrefix = "const bool uHdrEmissiveBoost";
-        const size_t pos = src.find(kPrefix);
-        if (pos == std::string_view::npos)
-            return false;
-        size_t eq = src.find('=', pos + kPrefix.size());
-        if (eq == std::string_view::npos || eq - pos > 48)
-            return false;
-        ++eq;
-        while (eq < src.size() && (src[eq] == ' ' || src[eq] == '\t'))
-            ++eq;
-        auto isBoundary = [&](size_t end) {
-            if (end >= src.size()) return true;
-            const char c = src[end];
-            return c == ';' || c == ' ' || c == '\t' || c == '\r' || c == '\n';
-        };
-        if (src.substr(eq, 4) == "true" && isBoundary(eq + 4))
-        {
-            outVal = true;
-            return true;
-        }
-        if (src.substr(eq, 5) == "false" && isBoundary(eq + 5))
-        {
-            outVal = false;
-            return true;
-        }
-        return false;
-    }
-
-    bool PatchEmissiveShaderSource(std::string_view src, std::string& outPatched)
-    {
-        if (src.find("omwHdrEmissiveBoost") != std::string_view::npos)
-            return false;
-        // OpenMW 0.49 - 0.51 (legacy uniform float emissiveMult)
-        {
-            constexpr std::string_view kDecl = "uniform float emissiveMult;";
-            constexpr std::string_view kTarget = "getEmissionColor().xyz * emissiveMult";
-            const size_t declPos = src.find(kDecl);
-            const size_t targetPos = src.find(kTarget);
-            if (declPos != std::string_view::npos && targetPos != std::string_view::npos && declPos < targetPos)
-            {
-                constexpr std::string_view kDeclRepl =
-                    "uniform float emissiveMult;\nuniform float omwHdrEmissiveBoost;";
-                constexpr std::string_view kTargetRepl =
-                    "(getEmissionColor().xyz * emissiveMult * mix(1.0, max(omwHdrEmissiveBoost, 1.0), step(0.85, max(getEmissionColor().r, max(getEmissionColor().g, getEmissionColor().b)))))";
-
-                outPatched.clear();
-                outPatched.reserve(src.size() + 220);
-                outPatched.append(src.substr(0, declPos));
-                outPatched.append(kDeclRepl);
-                outPatched.append(src.substr(declPos + kDecl.size(), targetPos - (declPos + kDecl.size())));
-                outPatched.append(kTargetRepl);
-                outPatched.append(src.substr(targetPos + kTarget.size()));
-                return true;
-            }
-        }
-
-        // OpenMW 0.52+ (Material struct: objects.frag, bs/default.frag, objects.vert)
-        constexpr std::string_view kFrag052 = "getEmissionColor(material, passColor).xyz * material.emissiveMult";
-        constexpr std::string_view kVert052 = "emissionColor * material.emissiveMult";
-        const bool hasFrag052 = src.find(kFrag052) != std::string_view::npos;
-        const bool hasVert052 = src.find(kVert052) != std::string_view::npos;
-        if (!hasFrag052 && !hasVert052)
-            return false;
-
-        const size_t mainPos = src.find("void main(");
-        if (mainPos == std::string_view::npos)
-            return false;
-
-        outPatched.clear();
-        outPatched.reserve(src.size() + 512);
-        outPatched.append(src.substr(0, mainPos));
-        outPatched.append("uniform float omwHdrEmissiveBoost;\n");
-
-        const std::string_view target = hasFrag052 ? kFrag052 : kVert052;
-        const std::string_view repl = hasFrag052
-            ? std::string_view("(getEmissionColor(material, passColor).xyz * material.emissiveMult * mix(1.0, max(omwHdrEmissiveBoost, 1.0), step(0.85, max(getEmissionColor(material, passColor).r, max(getEmissionColor(material, passColor).g, getEmissionColor(material, passColor).b)))))")
-            : std::string_view("(emissionColor * material.emissiveMult * mix(1.0, max(omwHdrEmissiveBoost, 1.0), step(0.85, max(emissionColor.r, max(emissionColor.g, emissionColor.b)))))");
-
-        size_t cursor = mainPos;
-        bool replacedAny = false;
-        while (true)
-        {
-            const size_t hit = src.find(target, cursor);
-            if (hit == std::string_view::npos)
-                break;
-            outPatched.append(src.substr(cursor, hit - cursor));
-            outPatched.append(repl);
-            cursor = hit + target.size();
-            replacedAny = true;
-        }
-        if (!replacedAny)
-            return false;
-        outPatched.append(src.substr(cursor));
-        return true;
-    }
-
     bool OnCreatePipeline(
         reshade::api::device* device,
         reshade::api::pipeline_layout /*layout*/,
@@ -636,8 +538,6 @@ namespace
         if (device->get_api() != reshade::api::device_api::opengl)
             return false;
         const float boost = omwhdr::GetConfig().emissiveHdrBoost;
-        if (boost <= 1.001f)
-            return false;
 
         thread_local std::string patchedVertSrc;
         thread_local std::string patchedFragSrc;
@@ -654,14 +554,14 @@ namespace
 
             const bool isVert = (subobjects[i].type == reshade::api::pipeline_subobject_type::vertex_shader);
             std::string& dst = isVert ? patchedVertSrc : patchedFragSrc;
-            std::string_view src(static_cast<const char*>(sh->code), sh->code_size);
-            if (!PatchEmissiveShaderSource(src, dst))
+            const std::string_view src(static_cast<const char*>(sh->code), sh->code_size);
+
+            if (boost <= 1.001f || !omwhdr::PatchEmissiveShaderSource(src, dst))
                 continue;
 
             sh->code = dst.data();
             sh->code_size = dst.size();
             modified = true;
-
             if (++g_state.patchedEmissiveCount <= 6)
             {
                 omwhdr::LogInfo("[ReShade] Patched OpenMW %s emissive shader (live F2 toggle, boost=%.2fx)",
@@ -698,7 +598,7 @@ namespace
             if (!sh || !sh->code || sh->code_size == 0)
                 continue;
             std::string_view src(static_cast<const char*>(sh->code), sh->code_size);
-            if (src.find(kTrueHdrMarker) != std::string_view::npos)
+            if (src.find(omwhdr::kTrueHdrMarker) != std::string_view::npos)
             {
                 g_state.trueHdrPipelines.insert(pipeline.handle);
                 if (g_state.glLoaded && g_state.gl.glGetUniformLocation && glProg != 0)
@@ -707,11 +607,11 @@ namespace
                     if (tLoc >= 0)
                         g_state.trueHdrEmissiveToggleLoc[pipeline.handle] = tLoc;
                 }
-                bool staticBoost = false;
-                if (ParseStaticTrueHdrEmissiveBoost(src, staticBoost))
+                const omwhdr::TrueHdrStatics statics = omwhdr::ParseTrueHdrStatics(src);
+                if (statics.emissiveBoost)
                 {
-                    g_state.trueHdrStaticEmissive[pipeline.handle] = staticBoost;
-                    g_state.emissiveBoostEnabled = staticBoost;
+                    g_state.trueHdrStaticEmissive[pipeline.handle] = *statics.emissiveBoost;
+                    g_state.emissiveBoostEnabled = *statics.emissiveBoost;
                 }
                 else
                 {
@@ -1065,7 +965,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID /*lpvReserved*/)
 
         auto cfg = omwhdr::LoadOrCreateConfig();
         g_state.userHdrEnabled = cfg.enabled;
-        omwhdr::LogInfo("OpenMW True HDR ReShade Add-on loaded (v1.4.0)");
+        omwhdr::LogInfo("OpenMW True HDR ReShade Add-on loaded (v" OMW_HDR_VERSION ")");
 
         reshade::register_event<reshade::addon_event::init_effect_runtime>(OnInitEffectRuntime);
         reshade::register_event<reshade::addon_event::destroy_effect_runtime>(OnDestroyEffectRuntime);

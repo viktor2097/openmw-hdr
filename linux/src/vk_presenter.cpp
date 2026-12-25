@@ -157,6 +157,7 @@ namespace omwhdr
             uint32_t sceneIsLinearHdr;
             uint32_t hasUiOverlay;
             uint32_t outMode;
+            float scenePaperWhiteNits;
         };
 
         const char* ColorSpaceName(VkColorSpaceKHR cs)
@@ -896,7 +897,8 @@ namespace omwhdr
             md.maxLuminance = cfg.hdrMaxLuminanceNits;
             md.minLuminance = 0.0001f;
             md.maxContentLightLevel = cfg.hdrMaxLuminanceNits;
-            md.maxFrameAverageLightLevel = std::min(400.0f, cfg.hdrMaxLuminanceNits * 0.4f);
+            // Frame-average light level is not measured; 0 is CTA-861.3's "unknown".
+            md.maxFrameAverageLightLevel = 0.0f;
             mVk->vkSetHdrMetadataEXT(mDevice, 1, &mSwapchain, &md);
         }
 
@@ -1791,6 +1793,7 @@ namespace omwhdr
         GLuint uiFbo,
         bool sceneIsLinearHdr,
         bool hasUiOverlay,
+        float scenePaperWhiteNits,
         const Config& cfg)
     {
         if (!IsSwapchainValid())
@@ -1908,6 +1911,7 @@ namespace omwhdr
         pc.sceneIsLinearHdr = effectiveSceneLinearHdr ? 1u : 0u;
         pc.hasUiOverlay = effectiveHasUiOverlay ? 1u : 0u;
         pc.outMode = mOutMode;
+        pc.scenePaperWhiteNits = scenePaperWhiteNits;
         mVk->vkCmdPushConstants(mCmdBuf, mPipeLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
         mVk->vkCmdDraw(mCmdBuf, 3, 1, 0, 0);
 

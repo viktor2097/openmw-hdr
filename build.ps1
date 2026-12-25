@@ -27,7 +27,7 @@ call "$VcVars" >nul 2>&1
 if errorlevel 1 exit /b 1
 
 cl /nologo /std:c++20 /EHsc /O2 /MT /W4 /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
-    /I"$Root\src" /I"$Root\third_party\reshade" /Fo"$BuildDir\\" /c ^
+    /I"$Root\src" /I"$Root\shared" /I"$Root\third_party\reshade" /Fo"$BuildDir\\" /c ^
     "$Root\src\config.cpp" ^
     "$Root\src\hdr_presenter.cpp" ^
     "$Root\src\reshade_addon.cpp"
