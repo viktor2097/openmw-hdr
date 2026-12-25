@@ -627,7 +627,7 @@ fragment hdr_rcas {
 
 technique {
     description = "Native HDR output for OpenMW 0.49+, with optional bloom and peak-normalized RCAS sharpening. Place last in the shader chain.";
-    version = "1.6.1";
+    version = "1.6.2";
     author = "openmw-true-hdr";
     passes = bloom_down1, bloom_down2, bloom_down3, bloom_down4, bloom_up3, bloom_up2, hdr_tonemap, hdr_rcas;
 }

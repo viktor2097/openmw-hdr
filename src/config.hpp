@@ -29,6 +29,7 @@ namespace omwhdr
         float uiPaperWhiteNits = 200.0f;
         float fallbackSdrPaperWhiteNits = 200.0f;
         float emissiveHdrBoost = 1.5f;
+        float starHdrBoost = 1.5f;
         OutputMode outputMode = OutputMode::ScRGB;
         TransferMode transferMode = TransferMode::Auto;
     };

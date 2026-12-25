@@ -55,6 +55,7 @@ namespace
         bool virtualFboActiveThisFrame = false;
         bool logicalBackbufferBound = false;
         bool sawTrueHdrThisFrame = false;
+        bool sawTrueHdrLastFrame = false;
         bool uiOverlayActive = false;
         bool hasUiDrawsThisFrame = false;
         bool reshadeOverlayOpen = false;
@@ -67,6 +68,7 @@ namespace
         uint64_t frameCounter = 0;
         uint64_t upgradedCount = 0;
         uint64_t patchedEmissiveCount = 0;
+        uint64_t patchedNightSkyCount = 0;
 
         uint64_t currentPipeline = 0;
         bool emissiveBoostEnabled = false;
@@ -75,6 +77,7 @@ namespace
         std::unordered_map<uint64_t, GLint> trueHdrEmissiveToggleLoc;
         std::unordered_map<uint64_t, GLint> trueHdrSdrOutputLoc;
         std::unordered_map<uint64_t, GLint> emissiveBoostUniformLoc;
+        std::unordered_map<uint64_t, GLint> starGainUniformLoc;
 
         GLuint hdrSceneFbo = 0;
         GLuint hdrSceneTex = 0;
@@ -609,7 +612,9 @@ namespace
     {
         if (device->get_api() != reshade::api::device_api::opengl)
             return false;
-        const float boost = omwhdr::GetConfig().emissiveHdrBoost;
+        const omwhdr::Config cfg = omwhdr::GetConfig();
+        const float boost = cfg.emissiveHdrBoost;
+        const float starBoost = cfg.starHdrBoost;
 
         thread_local std::string patchedVertSrc;
         thread_local std::string patchedFragSrc;
@@ -628,17 +633,36 @@ namespace
             std::string& dst = isVert ? patchedVertSrc : patchedFragSrc;
             const std::string_view src(static_cast<const char*>(sh->code), sh->code_size);
 
-            if (boost <= 1.001f || !omwhdr::PatchEmissiveShaderSource(src, dst))
+            std::string patched;
+            bool changed = false;
+            if (boost > 1.001f && omwhdr::PatchEmissiveShaderSource(src, patched))
+            {
+                changed = true;
+                if (++g_state.patchedEmissiveCount <= 6)
+                {
+                    omwhdr::LogInfo("[ReShade] Patched OpenMW %s emissive shader (live F2 toggle, boost=%.2fx)",
+                        isVert ? "vertex" : "fragment", boost);
+                }
+            }
+            if (!isVert && starBoost > 1.001f)
+            {
+                const std::string_view current = changed ? std::string_view(patched) : src;
+                std::string withStars;
+                if (omwhdr::PatchNightSkyShaderSource(current, withStars))
+                {
+                    patched = std::move(withStars);
+                    changed = true;
+                    if (++g_state.patchedNightSkyCount <= 4)
+                        omwhdr::LogInfo("[ReShade] Patched OpenMW night sky shader (StarHdrBoost=%.2fx)", starBoost);
+                }
+            }
+            if (!changed)
                 continue;
 
+            dst = std::move(patched);
             sh->code = dst.data();
             sh->code_size = dst.size();
             modified = true;
-            if (++g_state.patchedEmissiveCount <= 6)
-            {
-                omwhdr::LogInfo("[ReShade] Patched OpenMW %s emissive shader (live F2 toggle, boost=%.2fx)",
-                    isVert ? "vertex" : "fragment", boost);
-            }
         }
         return modified;
     }
@@ -653,6 +677,11 @@ namespace
         if (device->get_api() != reshade::api::device_api::opengl)
             return;
 
+        // ReShade also reports vertex array objects through this event; only programs carry shaders.
+        constexpr uint64_t kGlProgramObjectType = 0x82E2ull;
+        if ((pipeline.handle >> 40) != kGlProgramObjectType)
+            return;
+
         EnsureGlProcsLoaded();
         const GLuint glProg = static_cast<GLuint>(pipeline.handle & 0xFFFFFFFFu);
         if (g_state.glLoaded && g_state.gl.glGetUniformLocation && glProg != 0)
@@ -660,6 +689,9 @@ namespace
             const GLint eLoc = g_state.gl.glGetUniformLocation(glProg, "omwHdrEmissiveBoost");
             if (eLoc >= 0)
                 g_state.emissiveBoostUniformLoc[pipeline.handle] = eLoc;
+            const GLint sLoc = g_state.gl.glGetUniformLocation(glProg, "omwHdrStarGain");
+            if (sLoc >= 0)
+                g_state.starGainUniformLoc[pipeline.handle] = sLoc;
         }
 
         for (uint32_t i = 0; i < subobject_count; ++i)
@@ -706,6 +738,7 @@ namespace
         g_state.trueHdrEmissiveToggleLoc.erase(pipeline.handle);
         g_state.trueHdrSdrOutputLoc.erase(pipeline.handle);
         g_state.emissiveBoostUniformLoc.erase(pipeline.handle);
+        g_state.starGainUniformLoc.erase(pipeline.handle);
         if (g_state.currentPipeline == pipeline.handle)
             g_state.currentPipeline = 0;
     }
@@ -722,6 +755,13 @@ namespace
             {
                 const float val = g_state.emissiveBoostEnabled ? omwhdr::GetConfig().emissiveHdrBoost : 1.0f;
                 g_state.gl.glUniform1f(it->second, val);
+            }
+            auto sit = g_state.starGainUniformLoc.find(pipeline.handle);
+            if (sit != g_state.starGainUniformLoc.end())
+            {
+                const bool active = g_state.IsHdrEffectivelyEnabled() && g_state.sawTrueHdrLastFrame;
+                const float gain = active ? std::max(0.0f, omwhdr::GetConfig().starHdrBoost - 1.0f) : 0.0f;
+                g_state.gl.glUniform1f(sit->second, gain);
             }
         }
     }
@@ -1029,6 +1069,7 @@ namespace
         }
 
         ++g_state.frameCounter;
+        g_state.sawTrueHdrLastFrame = g_state.sawTrueHdrThisFrame;
         g_state.sawTrueHdrThisFrame = false;
         g_state.uiOverlayActive = false;
         g_state.hasUiDrawsThisFrame = false;

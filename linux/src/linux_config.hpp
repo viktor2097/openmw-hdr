@@ -30,6 +30,7 @@ namespace omwhdr
         float fallbackSdrPaperWhiteNits = 200.0f;
         float hdrMaxLuminanceNits = 1000.0f;
         float emissiveHdrBoost = 1.5f;
+        float starHdrBoost = 1.5f;
         OutputMode outputMode = OutputMode::Auto;
         TransferMode transferMode = TransferMode::Auto;
     };

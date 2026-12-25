@@ -204,6 +204,7 @@ namespace
         GLuint currentProgram = 0;
         bool virtualFboActive = false;
         bool sawTrueHdrThisFrame = false;
+        bool sawTrueHdrLastFrame = false;
         bool uiOverlayActive = false;
         bool hasUiDrawsThisFrame = false;
         bool emissiveBoostEnabled = false;
@@ -211,6 +212,7 @@ namespace
         float scenePaperWhiteNits = 203.0f;
         uint64_t upgradedCount = 0;
         uint64_t patchedEmissiveCount = 0;
+        uint64_t patchedNightSkyCount = 0;
 
         std::unordered_set<GLuint> trueHdrShaders;
         std::unordered_map<GLuint, omwhdr::TrueHdrStatics> trueHdrShaderStatics;
@@ -218,6 +220,7 @@ namespace
         std::unordered_map<GLuint, omwhdr::TrueHdrStatics> trueHdrProgramStatics;
         std::unordered_map<GLuint, GLint> trueHdrEmissiveToggleLoc;
         std::unordered_map<GLuint, GLint> emissiveBoostUniformLoc;
+        std::unordered_map<GLuint, GLint> starGainUniformLoc;
 
         GLuint ActiveVirtualDrawFbo() const
         {
@@ -1051,6 +1054,7 @@ extern "C"
         }
 
         // 2. Prepare virtual FBOs for the NEXT frame.
+        S().sawTrueHdrLastFrame = S().sawTrueHdrThisFrame;
         S().sawTrueHdrThisFrame = false;
         S().uiOverlayActive = false;
         S().hasUiDrawsThisFrame = false;
@@ -1407,18 +1411,33 @@ extern "C"
             }
 
             const float boost = cfg.emissiveHdrBoost;
-            if (boost > 1.001f)
+            const float starBoost = cfg.starHdrBoost;
+            std::string patched;
+            bool changed = false;
+            if (boost > 1.001f && omwhdr::PatchEmissiveShaderSource(combined, patched))
             {
-                std::string patched;
-                if (omwhdr::PatchEmissiveShaderSource(combined, patched))
+                changed = true;
+                if (++S().patchedEmissiveCount <= 6)
+                    omwhdr::LogInfo("[Linux] Patched OpenMW emissive shader (live F2 toggle, boost=%.2fx)", boost);
+            }
+            if (starBoost > 1.001f)
+            {
+                const std::string_view current = changed ? std::string_view(patched) : std::string_view(combined);
+                std::string withStars;
+                if (omwhdr::PatchNightSkyShaderSource(current, withStars))
                 {
-                    if (++S().patchedEmissiveCount <= 6)
-                        omwhdr::LogInfo("[Linux] Patched OpenMW emissive shader (live F2 toggle, boost=%.2fx)", boost);
-                    const GLchar* ptr = patched.c_str();
-                    const GLint len = static_cast<GLint>(patched.size());
-                    S().real.glShaderSource(shader, 1, &ptr, &len);
-                    return;
+                    patched = std::move(withStars);
+                    changed = true;
+                    if (++S().patchedNightSkyCount <= 4)
+                        omwhdr::LogInfo("[Linux] Patched OpenMW night sky shader (StarHdrBoost=%.2fx)", starBoost);
                 }
+            }
+            if (changed)
+            {
+                const GLchar* ptr = patched.c_str();
+                const GLint len = static_cast<GLint>(patched.size());
+                S().real.glShaderSource(shader, 1, &ptr, &len);
+                return;
             }
         }
         S().real.glShaderSource(shader, count, string, length);
@@ -1451,6 +1470,12 @@ extern "C"
             else
                 S().emissiveBoostUniformLoc.erase(program);
 
+            const GLint sLoc = S().real.glGetUniformLocation(program, "omwHdrStarGain");
+            if (sLoc >= 0)
+                S().starGainUniformLoc[program] = sLoc;
+            else
+                S().starGainUniformLoc.erase(program);
+
             if (S().trueHdrPrograms.count(program) > 0)
             {
                 const GLint tLoc = S().real.glGetUniformLocation(program, "uHdrEmissiveBoost");
@@ -1481,6 +1506,13 @@ extern "C"
                 const float val = S().emissiveBoostEnabled ? omwhdr::GetConfig().emissiveHdrBoost : 1.0f;
                 S().real.glUniform1f(it->second, val);
             }
+            auto sit = S().starGainUniformLoc.find(program);
+            if (sit != S().starGainUniformLoc.end() && S().real.glUniform1f)
+            {
+                const bool active = S().presenter.IsSwapchainValid() && S().presenter.IsHdrSwapchain() && S().sawTrueHdrLastFrame;
+                const float gain = active ? std::max(0.0f, omwhdr::GetConfig().starHdrBoost - 1.0f) : 0.0f;
+                S().real.glUniform1f(sit->second, gain);
+            }
         }
     }
 
@@ -1495,6 +1527,7 @@ extern "C"
             S().trueHdrProgramStatics.erase(program);
             S().trueHdrEmissiveToggleLoc.erase(program);
             S().emissiveBoostUniformLoc.erase(program);
+            S().starGainUniformLoc.erase(program);
             if (S().currentProgram == program) S().currentProgram = 0;
         }
         S().real.glDeleteProgram(program);

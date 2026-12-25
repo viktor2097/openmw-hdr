@@ -96,6 +96,8 @@ namespace omwhdr
                 << "FallbackSdrPaperWhiteNits = 200.0\n"
                 << "# Multiplier (1.0-3.0) for full-emissive surfaces when HDR Emissive Light Boost is on in F2; 1.0 disables it\n"
                 << "EmissiveHdrBoost = 1.5\n"
+                << "# Multiplier (1.0-4.0) for bright night-sky stars in HDR (dark sky, nebulae & moons untouched); 1.0 disables it\n"
+                << "StarHdrBoost = 1.5\n"
                 << "AllowTearing = true\n"
                 << "DebugLog = false\n";
         }
@@ -189,6 +191,10 @@ namespace omwhdr
             else if (key == "emissivehdrboost")
             {
                 try { cfg.emissiveHdrBoost = std::clamp(std::stof(val), 1.0f, 3.0f); } catch (...) {}
+            }
+            else if (key == "starhdrboost")
+            {
+                try { cfg.starHdrBoost = std::clamp(std::stof(val), 1.0f, 4.0f); } catch (...) {}
             }
             else if (key == "outputmode")
             {
