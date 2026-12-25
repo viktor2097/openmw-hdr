@@ -28,23 +28,23 @@ uniform_float uUiPaperWhiteNits {
 
 uniform_bool uGamma22Decode {
     display_name = "Gamma 2.2 Decode";
-    description = "ON: Pure Gamma 2.2 decode matching standard Gamma 2.2 displays. OFF: Piecewise sRGB decode.";
+    description = "ON: decode the scene and UI as pure gamma 2.2 (how SDR looks on a gamma 2.2 display). OFF: piecewise sRGB.";
     default = true;
 }
 
 uniform_int uTonemapper {
     header = "Tone Mapping";
-    display_name = "Tonemapper (0=Roll-off, 1=GT HDR, 2=Reinhard, 3=AgX, 4=Raw)";
-    description = "0: Neutral 1:1 midtones with exponential roll-off; 1: Uchimura/GT HDR; 2: Hue-preserving Reinhard; 3: AgX highlight desaturation; 4: Linear clip.";
+    display_name = "Tonemapper (0=Roll-off, 1=C-Infinity, 2=Clip)";
+    description = "All three are 1:1 below Roll-off Start and scale RGB together, so they do not change hue. 0: exponential roll-off to peak. 1: C-infinity roll-off (RenoDX, softer highlights). 2: no roll-off, clip at peak.";
     default = 0;
     min = 0;
-    max = 4;
+    max = 2;
     step = 1;
 }
 
 uniform_float uExposure {
     display_name = "Exposure (EV)";
-    description = "Scene exposure offset in stops.";
+    description = "Scene exposure offset in stops (0 = unchanged).";
     default = 0.0;
     min = -3.0;
     max = 3.0;
@@ -52,76 +52,58 @@ uniform_float uExposure {
 }
 
 uniform_float uShoulderStart {
-    display_name = "Highlight Roll-off Start";
-    description = "Normalized linear luminance where highlight roll-off begins (modes 0, 1, 3).";
+    display_name = "Roll-off Start";
+    description = "Brightness, relative to paper white, where highlight roll-off begins (tonemappers 0 and 1). Capped at 85% of peak.";
     default = 0.80;
     min = 0.25;
     max = 1.5;
     step = 0.05;
 }
 
-uniform_float uHighlightBoost {
-    display_name = "HDR Core Highlight Boost";
-    description = "Optional boost applied only above 1.05 linear (true HDR highlight cores).";
-    default = 0.0;
+uniform_float uSdrClipEmulation {
+    display_name = "SDR Highlight Clip Emulation";
+    description = "SDR clipped each colour channel at white, which turned bright flames yellow, then white. 0.0: keep the unclipped colour (flames stay orange). 1.0: the colour SDR showed, at HDR brightness. Nothing below SDR white is changed.";
+    default = 0.5;
     min = 0.0;
-    max = 2.0;
+    max = 1.0;
     step = 0.05;
 }
 
 uniform_float uContrast {
     header = "Color & Grading";
     display_name = "Contrast";
-    description = "Midtone contrast pivoted at 18% grey (1.0 = neutral).";
+    description = "Luminance contrast pivoted at 18% grey (1.0 = unchanged). Applied before tone mapping; hue and saturation are not affected.";
     default = 1.0;
     min = 0.5;
     max = 1.5;
     step = 0.02;
 }
 
-uniform_float uShadowToe {
-    display_name = "Black Floor Offset";
-    description = "Shadow lift/crush offset.";
-    default = 0.0;
-    min = -0.05;
-    max = 0.05;
-    step = 0.002;
-}
-
 uniform_float uSaturation {
     display_name = "Saturation";
-    description = "Linear-space color saturation (1.0 = neutral).";
+    description = "OKLab chroma scale at constant lightness and hue (1.0 = unchanged).";
     default = 1.0;
     min = 0.5;
     max = 1.6;
     step = 0.02;
 }
 
-uniform_float uGamutExpand {
-    display_name = "Wide-Gamut Expansion";
-    description = "Post-tonemap chroma expansion into scRGB wide gamut (0.0 = Rec.709).";
-    default = 0.0;
-    min = 0.0;
-    max = 0.5;
-    step = 0.02;
-}
-
 uniform_bool uHdrEmissiveBoost {
     header = "HDR Glow & Sharpening";
     display_name = "HDR Emissive Light Boost";
-    description = "Boosts full-emissive light fixtures (street lampposts, glowing windows) into proper HDR brightness instead of SDR paper white.";
+    description = "Multiplies full-emissive surfaces (lampposts, glowing windows) by EmissiveHdrBoost from openmw_hdr.ini. A creative boost, not part of the original look.";
     default = false;
 }
 
 uniform_bool uHdrBloom {
     display_name = "HDR Light Glow (Bloom)";
-    description = "Adds a subtle, shimmer-free linear-HDR glow around bright highlights (lampposts, torches, lava, spells).";
+    description = "Adds a linear-light glow around highlights brighter than paper white. Not part of the original look.";
     default = false;
 }
 
 uniform_float uSharpness {
     display_name = "HDR Adaptive Sharpening (RCAS)";
-    description = "PQ-space contrast-adaptive sharpening (0.0 = off, 1.0 = max). Preserves HDR highlights without clipping or negative ringing.";
+    description = "Contrast-adaptive sharpening in PQ space (0.0 = off, 1.0 = max).";
     default = 0.0;
     min = 0.0;
     max = 1.0;
@@ -136,8 +118,8 @@ uniform_bool uRcasDenoise {
 
 uniform_bool uHeatmap {
     header = "Diagnostics";
-    display_name = "HDR MaxCLL Heatmap";
-    description = "Grey <= paper white, cyan 200-400, green 400-700, yellow/red 700-peak, magenta >= peak.";
+    display_name = "Nit Heatmap";
+    description = "Brightest channel in nits: grey up to paper white, cyan to green up to 400, green to yellow up to 700, yellow to red up to peak, magenta at peak.";
     default = false;
 }
 
@@ -276,100 +258,127 @@ shared {
         return bt2020_to_bt709(pow(num / den, vec3(invM1)) * 125.0);
     }
 
-    float rolloff_scalar(float x, float shoulder, float peak)
+    // ---- OKLab (Bjorn Ottosson, 2020), linear BT.709 <-> OKLab ----
+    vec3 bt709_to_oklab(vec3 c)
     {
-        if (x <= shoulder || peak <= shoulder + 1e-4)
-            return min(x, peak);
-        float headroom = peak - shoulder;
-        return shoulder + headroom * (1.0 - exp(-(x - shoulder) / headroom));
-    }
-
-    vec3 tonemap_rolloff(vec3 c, float shoulder, float peak)
-    {
-        float y = max(hdr_luma(c), 1e-6);
-        float yMapped = rolloff_scalar(y, shoulder, peak);
-        vec3 byLuma = c * (yMapped / y);
-        vec3 byChan = vec3(
-            rolloff_scalar(c.r, shoulder, peak),
-            rolloff_scalar(c.g, shoulder, peak),
-            rolloff_scalar(c.b, shoulder, peak)
+        vec3 lms = vec3(
+            dot(c, vec3(0.4122214708, 0.5363325363, 0.0514459929)),
+            dot(c, vec3(0.2119034982, 0.6806995451, 0.1073969566)),
+            dot(c, vec3(0.0883024619, 0.2817188376, 0.6299787005))
         );
-        float desat = clamp((y - shoulder) / max(peak, 1.0), 0.0, 0.55);
-        return mix(byLuma, byChan, desat);
-    }
-
-    // Uchimura / Gran Turismo HDR curve (CEDEC 2017)
-    float gt_scalar(float x, float P, float a, float m, float l, float c, float b)
-    {
-        float l0 = ((P - m) * l) / a;
-        float S0 = m + l0;
-        float S1 = m + a * l0;
-        float C2 = (a * P) / max(P - S1, 1e-4);
-        float CP = -C2 / P;
-
-        float w0 = 1.0 - smoothstep(0.0, m, x);
-        float w2 = step(m + l0, x);
-        float w1 = 1.0 - w0 - w2;
-
-        float T = m * pow(max(x / m, 0.0), c) + b;
-        float L = m + a * (x - m);
-        float S = P - (P - S1) * exp(CP * (x - S0));
-        return T * w0 + L * w1 + S * w2;
-    }
-
-    vec3 tonemap_gt_hdr(vec3 col, float shoulder, float peak)
-    {
-        float P = max(peak, 1.05);
-        float m = 0.22;
-        float l = clamp(shoulder * 0.45, 0.15, 0.65);
-        vec3 byChan = vec3(
-            gt_scalar(max(col.r, 0.0), P, 1.0, m, l, 1.25, 0.0),
-            gt_scalar(max(col.g, 0.0), P, 1.0, m, l, 1.25, 0.0),
-            gt_scalar(max(col.b, 0.0), P, 1.0, m, l, 1.25, 0.0)
+        lms = pow(max(lms, vec3(0.0)), vec3(1.0 / 3.0));
+        return vec3(
+            dot(lms, vec3(0.2104542553,  0.7936177850, -0.0040720468)),
+            dot(lms, vec3(1.9779984951, -2.4285922050,  0.4505937099)),
+            dot(lms, vec3(0.0259040371,  0.7827717662, -0.8086757660))
         );
-        float y = max(hdr_luma(col), 1e-6);
-        vec3 byLuma = col * (gt_scalar(y, P, 1.0, m, l, 1.25, 0.0) / y);
-        float blend = clamp((y - m) / max(P * 0.8, 1.0), 0.15, 0.65);
-        return mix(byLuma, byChan, blend);
     }
 
-    vec3 tonemap_reinhard_hdr(vec3 c, float peak)
+    vec3 oklab_to_bt709(vec3 lab)
     {
-        float y = max(hdr_luma(c), 1e-6);
-        float p = max(peak, 1.0);
-        return c * (((y * p) / (y + p)) / y);
+        vec3 lms = vec3(
+            lab.x + 0.3963377774 * lab.y + 0.2158037573 * lab.z,
+            lab.x - 0.1055613458 * lab.y - 0.0638541728 * lab.z,
+            lab.x - 0.0894841775 * lab.y - 1.2914855480 * lab.z
+        );
+        lms = lms * lms * lms;
+        return vec3(
+            dot(lms, vec3( 4.0767416621, -3.3077115913,  0.2309699292)),
+            dot(lms, vec3(-1.2684380046,  2.6097574011, -0.3413193965)),
+            dot(lms, vec3(-0.0041960863, -0.7034186147,  1.7076147010))
+        );
     }
 
-    vec3 tonemap_agx_hdr(vec3 c, float shoulder, float peak)
+    // The 8-bit SDR framebuffer clipped each channel at 1.0, so a bright orange flame showed as yellow, then white.
+    // At strength 1 this gives the colour SDR showed (its OKLab hue and relative chroma) at the luminance the
+    // unclipped colour has; lower strengths blend toward it in OKLab. Colours SDR did not clip are returned as is.
+    // Same idea as RenoDX's "Hue Clip Emulation", with an exact reference because OpenMW has no SDR tonemapper.
+    vec3 emulate_sdr_clip(vec3 c, float strength)
     {
-        mat3 inset = mat3(
-            0.85662715, 0.13731897, 0.11189821,
-            0.09512124, 0.76124199, 0.07679942,
-            0.04825161, 0.10143904, 0.81130237
-        );
-        mat3 outset = mat3(
-            1.213490, -0.194538, -0.148935,
-            -0.141913, 1.351080, -0.108297,
-            -0.054565, -0.157438, 1.255700
-        );
-        vec3 v = max(inset * max(c, vec3(0.0)), vec3(0.0));
-        v = vec3(
-            rolloff_scalar(v.r, shoulder, peak),
-            rolloff_scalar(v.g, shoulder, peak),
-            rolloff_scalar(v.b, shoulder, peak)
-        );
-        return max(outset * v, vec3(0.0));
-    }
-
-    // Desaturates toward luminance only when an individual RGB channel exceeds peak.
-    vec3 protect_peak_channels(vec3 c, float peak)
-    {
-        float m = max(max(c.r, c.g), c.b);
-        if (m <= peak)
+        if (strength <= 0.0 || max(c.r, max(c.g, c.b)) <= 1.0)
             return c;
-        float y = clamp(hdr_luma(c), 0.0, peak);
-        float t = clamp((peak - y) / max(m - y, 1e-5), 0.0, 1.0);
-        return mix(vec3(y), c, t);
+        float y = hdr_luma(c);
+        vec3 sdr = min(c, vec3(1.0));
+        vec3 target = sdr * (y / hdr_luma(sdr));
+        vec3 blended = max(oklab_to_bt709(mix(bt709_to_oklab(c), bt709_to_oklab(target), strength)), vec3(0.0));
+        return blended * (y / max(hdr_luma(blended), 1e-6));
+    }
+
+    // Luminance contrast pivoted at 18% grey. One scale for all three channels, so RGB ratios are kept.
+    vec3 grade_contrast(vec3 c, float contrast)
+    {
+        float y = hdr_luma(c);
+        if (abs(contrast - 1.0) < 1e-4 || y <= 1e-6)
+            return c;
+        return c * pow(y / 0.18, contrast - 1.0);
+    }
+
+    // OKLab chroma scale at constant lightness and hue.
+    vec3 grade_saturation(vec3 c, float saturation)
+    {
+        if (abs(saturation - 1.0) < 1e-4)
+            return c;
+        vec3 lab = bt709_to_oklab(c);
+        vec3 graded = oklab_to_bt709(vec3(lab.x, lab.yz * saturation));
+        if (saturation > 1.0 && min(graded.r, min(graded.g, graded.b)) < 0.0)
+        {
+            // The full scale leaves BT.709. Bisect for the largest scale that stays inside, so the colour stops
+            // at the gamut edge on its own hue line instead of being clipped off it.
+            float inside = 1.0;
+            float outside = saturation;
+            for (int i = 0; i < 8; ++i)
+            {
+                float mid = 0.5 * (inside + outside);
+                vec3 probe = oklab_to_bt709(vec3(lab.x, lab.yz * mid));
+                if (min(probe.r, min(probe.g, probe.b)) < 0.0)
+                    outside = mid;
+                else
+                    inside = mid;
+            }
+            graded = (inside > 1.0) ? oklab_to_bt709(vec3(lab.x, lab.yz * inside)) : c;
+        }
+        return max(graded, vec3(0.0));
+    }
+
+    // Exponential shoulder: identity up to start, C1 at the join, asymptotic to peak.
+    float rolloff_exp(float x, float start, float peak)
+    {
+        if (x <= start)
+            return x;
+        float headroom = peak - start;
+        return start + headroom * (1.0 - exp(-(x - start) / headroom));
+    }
+
+    // C-infinity roll-off: identity up to anchor, every derivative continuous at the join, asymptotic to peak.
+    // Port of renodx::tonemap::CInfinityRollOff (RenoDX src/shaders/tonemap/c_infinity_rolloff.hlsl,
+    // Musa Haji, MIT License) at its default compression strength of 1.5.
+    float rolloff_cinfinity(float x, float anchor, float peak)
+    {
+        const float strength = 1.5;
+        float dist = x - anchor;
+        if (dist <= 0.0)
+            return x;
+        float range = peak - anchor;
+        float invPos = range / (strength * dist);
+        return anchor + range / (strength * invPos + exp2(-invPos));
+    }
+
+    // Maps the largest channel and scales the other two by the same factor, so RGB ratios (and hue) are kept
+    // and no channel exceeds peak. Expects c >= 0 and peak >= 1 (paper white = 1.0).
+    vec3 tonemap_max_channel(vec3 c, int mode, float shoulder, float peak)
+    {
+        float m = max(c.r, max(c.g, c.b));
+        float start = min(shoulder, peak * 0.85);
+        float mapped;
+        if (mode == 0)
+            mapped = rolloff_exp(m, start, peak);
+        else if (mode == 1)
+            mapped = rolloff_cinfinity(m, start, peak);
+        else
+            mapped = min(m, peak);
+        if (mapped == m)
+            return c;
+        return c * (mapped / m);
     }
 
     vec3 bloom_prefilter(vec3 lin)
@@ -513,6 +522,7 @@ fragment hdr_tonemap(rt1 = RT_Bloom1, rt2 = RT_BloomUp2) {
     void main()
     {
         vec3 col = srgb_to_linear_extended(omw_GetLastShader(omw_TexCoord).rgb, uGamma22Decode);
+        col = emulate_sdr_clip(col, uSdrClipEmulation);
         if (uHdrBloom)
         {
             vec3 tight = upsample_tent9(RT_Bloom1, omw_TexCoord, omw.rcpResolution * 2.0);
@@ -520,38 +530,11 @@ fragment hdr_tonemap(rt1 = RT_Bloom1, rt2 = RT_BloomUp2) {
             col += tight * 0.04 + wide * 0.05;
         }
         col *= exp2(uExposure);
-        col = max(col + vec3(uShadowToe), vec3(0.0));
-        col = pow(max(col / 0.18, vec3(0.0)), vec3(uContrast)) * 0.18;
-
-        if (uHighlightBoost > 0.001)
-        {
-            float y = hdr_luma(col);
-            float excess = max(y - 1.05, 0.0);
-            col *= 1.0 + uHighlightBoost * pow(excess, 1.5);
-        }
-
-        float yPre = hdr_luma(col);
-        col = max(mix(vec3(yPre), col, uSaturation), vec3(0.0));
+        col = grade_contrast(col, uContrast);
+        col = grade_saturation(col, uSaturation);
 
         float peakRatio = max(uPeakNits / max(uPaperWhiteNits, 1.0), 1.0);
-        if (uTonemapper == 0)
-            col = tonemap_rolloff(col, uShoulderStart, peakRatio);
-        else if (uTonemapper == 1)
-            col = tonemap_gt_hdr(col, uShoulderStart, peakRatio);
-        else if (uTonemapper == 2)
-            col = tonemap_reinhard_hdr(col, peakRatio);
-        else if (uTonemapper == 3)
-            col = tonemap_agx_hdr(col, uShoulderStart, peakRatio);
-        else
-            col = min(col, vec3(peakRatio));
-
-        if (uGamutExpand > 0.001)
-        {
-            float yPost = hdr_luma(col);
-            col = max(vec3(yPost) + (col - vec3(yPost)) * (1.0 + uGamutExpand), vec3(-0.25 * yPost));
-        }
-
-        col = protect_peak_channels(col, peakRatio);
+        col = tonemap_max_channel(col, uTonemapper, uShoulderStart, peakRatio);
 
         // Output linear Rec.709 scRGB (1.0 = 80 nits) to OpenMW's FP16 ping-pong target.
         omw_FragColor = vec4(col * (uPaperWhiteNits / 80.0), 1.0);
@@ -563,7 +546,7 @@ fragment hdr_rcas {
 
     void main()
     {
-        // Marker matched by openmw_true_hdr.addon64 to split the 3D HDR scene from MyGUI.
+        // Marker the add-on searches this pass's source for: everything drawn after it is MyGUI.
         const float OPENMW_TRUE_HDR_OUTPUT_PASS = 1.0;
 
         vec3 scRgb = omw_GetLastPass(omw_TexCoord).rgb;
@@ -605,14 +588,14 @@ fragment hdr_rcas {
 
             float rcpL = 1.0 / (4.0 * lobe + 1.0);
             vec3 outPq = clamp((lobe * (b + d + f + h) + e) * rcpL, 0.0, 1.0);
-            scRgb = pq2020_to_scrgb(outPq);
-            if (uGamutExpand <= 0.001)
-                scRgb = max(scRgb, vec3(0.0));
-            scRgb = protect_peak_channels(scRgb, uPeakNits / 80.0);
+            scRgb = max(pq2020_to_scrgb(outPq), vec3(0.0));
+            scRgb = tonemap_max_channel(scRgb, 2, 0.0, uPeakNits / 80.0);
         }
 
-        // Keep uHdrEmissiveBoost active so openmw_true_hdr.addon64 can read the live F2 toggle.
-        scRgb *= OPENMW_TRUE_HDR_OUTPUT_PASS * mix(1.0, 1.000001, float(uHdrEmissiveBoost));
+        // Keeps uHdrEmissiveBoost an active uniform when OpenMW compiles uniforms as dynamic, so the add-on can
+        // read the live F2 toggle. Never true (peak is clamped to >= 200), so the output is not changed.
+        if (uHdrEmissiveBoost && uPeakNits < 0.0)
+            scRgb = vec3(0.0);
 
         if (uHeatmap)
         {
@@ -620,13 +603,15 @@ fragment hdr_rcas {
             scRgb = nit_heatmap(outNits, uPaperWhiteNits, uPeakNits) * (uPaperWhiteNits / 80.0);
         }
 
-        omw_FragColor = vec4(scRgb, uUiPaperWhiteNits);
+        // Alpha carries per-frame settings to the add-on's compositor: magnitude = UI brightness in nits,
+        // sign = decode (positive: gamma 2.2, negative: piecewise sRGB).
+        omw_FragColor = vec4(scRgb, uGamma22Decode ? uUiPaperWhiteNits : -uUiPaperWhiteNits);
     }
 }
 
 technique {
-    description = "Native HDR output + optional HDR bloom and PQ-space HDR RCAS for OpenMW 0.49+. Place last in the shader chain.";
-    version = "1.4";
+    description = "Native HDR output for OpenMW 0.49+, with optional bloom and PQ-space RCAS sharpening. Place last in the shader chain.";
+    version = "1.6.0";
     author = "openmw-true-hdr";
     passes = bloom_down1, bloom_down2, bloom_down3, bloom_down4, bloom_up3, bloom_up2, hdr_tonemap, hdr_rcas;
 }
