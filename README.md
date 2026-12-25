@@ -43,7 +43,7 @@ See [linux/LINUX_README.txt](linux/LINUX_README.txt) for manual launch commands 
   - **Display Calibration:** Peak Brightness (Nits), Scene Paper White, UI / HUD Brightness, Gamma 2.2 Decode (on by default; off = piecewise sRGB; applies to both the scene and the UI)
   - **Tone Mapping:** `Roll-off` (exponential), `C-Infinity` (smoother, from RenoDX), `Clip`; Exposure, Roll-off Start, SDR Highlight Clip Emulation. All three tonemappers leave everything below Roll-off Start untouched and scale RGB together, so they do not shift hue. **SDR Highlight Clip Emulation** (default 0.5) controls how much of SDR's per-channel highlight clipping is kept: at 0 bright flames stay orange, at 1 they turn yellow then white as they did in SDR, at HDR brightness. It changes nothing below SDR white.
   - **Color & Grading:** Contrast (luminance, pivoted at 18% grey), Saturation (OKLab chroma). Both do nothing at 1.0.
-  - **HDR Glow & Sharpening** (all off by default, none are part of the original look): **HDR Emissive Light Boost** (multiplies full-emissive surfaces such as lampposts by `EmissiveHdrBoost`), **HDR Light Glow (Bloom)**, and PQ-space **HDR Adaptive Sharpening (RCAS)**
+  - **HDR Glow & Sharpening** (all off by default, none are part of the original look): **HDR Emissive Light Boost** (multiplies full-emissive surfaces such as lampposts by `EmissiveHdrBoost`), **HDR Light Glow (Bloom)**, and peak-normalized **HDR Adaptive Sharpening (RCAS)**
   - **Diagnostics:** Nit Heatmap
 - `Home`: Open/close the ReShade overlay.
 - `Ctrl + Alt + H`: Toggle HDR presentation on/off live.
@@ -88,7 +88,7 @@ Outputs are staged in `dist/linux/` (including `install.sh`).
 ## License & Third-Party Notices
 
 - **openmw-true-hdr:** MIT — see [LICENSE](LICENSE).
-- **PQ-space RCAS pass** in `shaders/true_hdr.omwfx`: derived from AMD FidelityFX FSR 1.0 RCAS (MIT License, Copyright (c) 2024 Advanced Micro Devices, Inc.).
+- **RCAS pass** in `shaders/true_hdr.omwfx`: derived from AMD FidelityFX FSR 1.0 RCAS (MIT License, Copyright (c) 2024 Advanced Micro Devices, Inc.).
 - **C-Infinity roll-off** in `shaders/true_hdr.omwfx`: ported from [RenoDX](https://github.com/clshortfuse/renodx) `src/shaders/tonemap/c_infinity_rolloff.hlsl` by Musa Haji (MIT License, Copyright (c) 2025 Carlos Lopez Jr.).
 - **OKLab conversion** in `shaders/true_hdr.omwfx`: Bjorn Ottosson's OKLab matrices (MIT License / public domain).
 - **ReShade Add-on API headers** in `third_party/reshade/`: BSD-3-Clause (Copyright (c) 2014 Patrick Mours).
