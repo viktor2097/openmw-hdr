@@ -1,6 +1,6 @@
 # openmw-hdr
 
-Native HDR (scRGB / HDR10) for OpenMW (0.49 - 0.52+) on **Windows x64** (ReShade 6+ add-on) and **Linux / Steam Deck OLED** (`LD_PRELOAD` Vulkan HDR10/scRGB bridge, no ReShade needed).
+Native HDR (HDR10 / scRGB) for OpenMW (0.49 - 0.52+) on **Windows x64** (standalone zero-ReShade `opengl32.dll` bridge, or optional legacy ReShade 6+ add-on) and **Linux / Steam Deck OLED** (`LD_PRELOAD` Vulkan HDR10/scRGB bridge, no ReShade needed).
 
 **[Live Interactive HDR10 vs. Stock SDR Comparison](https://openmw-true-hdr.viktor-f14.workers.dev)** *(open in Chrome, Edge, or Safari on an HDR display)*
 
@@ -8,11 +8,11 @@ Upgrades OpenMW's internal 8-bit scene and post-processing framebuffers to 16-bi
 
 ## Installation
 
-### Windows (ReShade 6+ Add-on)
-Requirements: Windows 10/11 (x64), HDR monitor with Windows HDR enabled (`Win + Alt + B`), OpenMW 0.49 - 0.52+ (x64), and **ReShade 6.0+ with full Add-on Support** (OpenGL).
+### Windows Standalone — Recommended (No ReShade)
+Requirements: Windows 10/11 (x64), HDR monitor with Windows HDR enabled (`Win + Alt + B`), OpenMW 0.49 - 0.52+ (x64).
 
-1. Install **ReShade 6.0+ (with full Add-on Support)** targeting `openmw.exe` using the **OpenGL** API.
-2. Copy `openmw_true_hdr.addon64` and `openmw_hdr.ini` into your OpenMW directory (next to `openmw.exe`).
+1. If upgrading from the older ReShade build, remove ReShade's `opengl32.dll`, `openmw_true_hdr.addon64`, and `openmw_hdr.ini` from your OpenMW folder.
+2. Copy `opengl32.dll` into your OpenMW directory (next to `openmw.exe`).
 3. Copy `shaders/true_hdr.omwfx` into `<Documents>\My Games\OpenMW\data\shaders\true_hdr.omwfx`.
 4. In `<Documents>\My Games\OpenMW\settings.cfg`, enable post-processing and unclamped lighting:
    ```ini
@@ -25,7 +25,15 @@ Requirements: Windows 10/11 (x64), HDR monitor with Windows HDR enabled (`Win + 
    ```
 5. Launch OpenMW, press `F2`, ensure `true_hdr` is **last** in your active shader chain, and set **Peak Brightness (Nits)** to your display's peak luminance.
 
-ReShade `.fx` shaders run directly on the 16-bit float scRGB HDR buffer, and Lilium's HDR Analysis / HDR shaders work out of the box.
+- **Using with [openmw-dlss-fsr](https://github.com/viktor2097/openmw-dlss-fsr):** Both mods use the exact same unified `opengl32.dll` (zero conflict, overwrite in either order). Put `omw_dlss_fsr` first and `true_hdr` last in `F2`.
+- **Optional ReShade shaders (e.g. Lilium HDR Analysis):** Install ReShade in **DirectX 10/11/12 (`dxgi.dll`)** mode instead of OpenGL — it hooks the D3D12 HDR10 swapchain directly with zero OpenGL CPU overhead.
+
+### Windows Legacy (ReShade 6+ Add-on)
+Only needed if you specifically want OpenGL ReShade depth-buffer shaders. Requirements: **ReShade 6.0+ with full Add-on Support** (OpenGL).
+
+1. Install **ReShade 6.0+ (with full Add-on Support)** targeting `openmw.exe` using the **OpenGL** API.
+2. Copy `openmw_true_hdr.addon64` and `openmw_hdr.ini` into your OpenMW directory (next to `openmw.exe`).
+3. Follow steps 3–5 above.
 
 ### Linux / Steam Deck OLED (`LD_PRELOAD`, no ReShade needed)
 Requirements: x86_64 Linux (glibc 2.38+, e.g. SteamOS 3.5+, Arch / CachyOS, Ubuntu 24.04+, Fedora 39+), HDR display with Wayland HDR (KDE Plasma 6+, Hyprland, GNOME 48+) or Gamescope, OpenMW 0.49 - 0.52+ (native or Flatpak).

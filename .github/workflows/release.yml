@@ -23,20 +23,42 @@ jobs:
         shell: pwsh
         run: .\build.ps1
 
-      - name: Package user release zip
+      - name: Package user release zips
         shell: pwsh
         run: |
           $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "dev-$($env:GITHUB_SHA.Substring(0, 7))" }
           $zipName = "openmw-hdr-$tag.zip"
           Compress-Archive -Path "dist\*" -DestinationPath $zipName -Force
           "ZIP_NAME=$zipName" | Out-File -FilePath $env:GITHUB_ENV -Append
-          Get-Item $zipName | Format-Table Name, Length
+
+          # Also package Windows Standalone (zero ReShade) using the unified opengl32.dll from openmw-dlss-fsr
+          $zipStandalone = "openmw-true-hdr-standalone-$tag.zip"
+          try {
+            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/viktor2097/openmw-dlss-fsr/releases/latest" -Headers @{ "User-Agent" = "openmw-hdr-ci" }
+            $asset = $rel.assets | Where-Object { $_.name -match '^openmw-dlss-fsr-v.*\.zip$' -and $_.name -notmatch 'linux|reshade' } | Select-Object -First 1
+            if ($asset) {
+              $tmpZip = Join-Path $env:RUNNER_TEMP "up.zip"
+              $tmpEx  = Join-Path $env:RUNNER_TEMP "up_ex"
+              $stDir  = Join-Path $env:RUNNER_TEMP "hdr_standalone"
+              Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $tmpZip -UseBasicParsing
+              Expand-Archive -Path $tmpZip -DestinationPath $tmpEx -Force
+              New-Item -ItemType Directory -Force -Path "$stDir\shaders" | Out-Null
+              Copy-Item -Force (Join-Path $tmpEx "opengl32.dll") (Join-Path $stDir "opengl32.dll")
+              Copy-Item -Force "shaders\true_hdr.omwfx" (Join-Path $stDir "shaders\true_hdr.omwfx")
+              Copy-Item -Force "LICENSE" (Join-Path $stDir "LICENSE")
+              Compress-Archive -Path "$stDir\*" -DestinationPath $zipStandalone -Force
+              "ZIP_STANDALONE=$zipStandalone" | Out-File -FilePath $env:GITHUB_ENV -Append
+            }
+          } catch {
+            Write-Warning "Could not fetch unified opengl32.dll for standalone zip: $_"
+          }
+          Get-Item *.zip | Format-Table Name, Length
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.ZIP_NAME }}
-          path: ${{ env.ZIP_NAME }}
+          path: "*.zip"
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -45,27 +67,30 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $notes = @"
-          Native HDR (scRGB / HDR10) for OpenMW (0.49 - 0.52+) on **Windows x64** (ReShade 6+ add-on) and **Linux / Steam Deck OLED** (`LD_PRELOAD` Vulkan HDR10/scRGB bridge, no ReShade needed).
+          Native HDR (HDR10 / scRGB) for OpenMW (0.49 - 0.52+) on **Windows x64** (no ReShade needed) and **Linux / Steam Deck OLED** (`LD_PRELOAD` Vulkan HDR10/scRGB bridge, no ReShade needed).
 
           **[Live Interactive HDR10 vs. Stock SDR Comparison](https://openmw-true-hdr.viktor-f14.workers.dev)** *(open in Chrome, Edge, or Safari on an HDR display)*
 
-          ### Windows Quick Install (`openmw-hdr-$($env:GITHUB_REF_NAME).zip`)
-          1. Install **ReShade 6.0+ (with full Add-on Support)** for `openmw.exe` (OpenGL).
-          2. Extract `openmw_true_hdr.addon64` and `openmw_hdr.ini` next to `openmw.exe`.
+          ### Windows Standalone — Recommended (`openmw-true-hdr-standalone-$($env:GITHUB_REF_NAME).zip`)
+          1. If upgrading from the older ReShade build, remove ReShade's `opengl32.dll`, `openmw_true_hdr.addon64`, and `openmw_hdr.ini` from your OpenMW folder.
+          2. Extract `opengl32.dll` next to `openmw.exe`.
           3. Copy `shaders\true_hdr.omwfx` to `<Documents>\My Games\OpenMW\data\shaders\true_hdr.omwfx`.
           4. In `settings.cfg`, set `clamp lighting = false` under `[Shaders]` and `enabled = true` / `chain = true_hdr` under `[Post Processing]`.
+          5. *Optional ReShade shaders (e.g. Lilium HDR):* Install ReShade in **DirectX 10/11/12 (`dxgi.dll`)** mode instead of OpenGL.
 
           ### Linux / Steam Deck OLED Quick Install (`openmw-hdr-linux-$($env:GITHUB_REF_NAME).tar.gz`)
           1. Extract the archive and run `./install.sh` (installs `libopenmw_true_hdr.so` + `true_hdr.omwfx`, updates `settings.cfg` for native & Flatpak OpenMW, and adds an **OpenMW (True HDR)** app menu launcher).
           2. Enable HDR in KDE/GNOME/Hyprland (or add **OpenMW (True HDR)** to Steam for SteamOS Game Mode) and launch!
           3. In-game, press **F2** and set **Peak Brightness (Nits)** for your display (Steam Deck OLED: 1000).
           "@
+          $assets = @($env:ZIP_NAME)
+          if ($env:ZIP_STANDALONE -and (Test-Path $env:ZIP_STANDALONE)) { $assets += $env:ZIP_STANDALONE }
           gh release view $env:GITHUB_REF_NAME *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release edit $env:GITHUB_REF_NAME --notes $notes
-            gh release upload $env:GITHUB_REF_NAME $env:ZIP_NAME --clobber
+            gh release upload $env:GITHUB_REF_NAME @assets --clobber
           } else {
-            gh release create $env:GITHUB_REF_NAME $env:ZIP_NAME `
+            gh release create $env:GITHUB_REF_NAME @assets `
               --title "OpenMW True HDR $env:GITHUB_REF_NAME" `
               --notes $notes
           }
